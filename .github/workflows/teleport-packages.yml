@@ -37,6 +37,8 @@ jobs:
         run: |
           bash -n deploy-teleport.sh
           bash -n install-repo.sh
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-yaml
           bash tests/deploy-test.sh
       - name: Validate real UFW before publication
         run: |

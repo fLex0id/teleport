@@ -199,4 +199,74 @@ wait_agent
 ok 'agent requires confirmed heartbeat, not merely active systemd'
 grep -q 'Refresh APT for DoH' <<<"$(declare -f dns_change)"
 ok 'DoH refreshes APT indexes even with dig installed'
+# Real node-name validation, including a bad default and explicit underscore.
+accept node_name_ok main-node
+accept node_name_ok Main.Node
+reject node_name_ok main_node
+reject node_name_ok _main
+responses=(main_node main-node); idx=0
+ask(){ ANSWER=${responses[idx]}; idx=$((idx+1)); }
+ask_node_name default-node
+[[ $ANSWER == main-node && $idx == 2 ]]
+ok 'invalid entered node name rejected'
+responses=(''); idx=0
+ask_node_name main_node
+[[ $ANSWER == main-node ]]
+ok 'invalid default node name normalized'
+# Exercise recovery using scratch state only, with real YAML parsing.
+CONF=$scratch/agent.yaml
+DATA=$scratch/agent-data
+TOKEN_FILE=$scratch/token-dir/join-token
+mkdir -p "$DATA" "${TOKEN_FILE%/*}"
+printf '%s' old-token >"$TOKEN_FILE"
+printf '%s' identity >"$DATA/host_uuid"
+deployment_begin agent example.com
+cat >"$CONF" <<EOF
+teleport:
+  proxy_server: example.com:443
+  data_dir: $DATA
+  auth_token: $TOKEN_FILE
+auth_service:
+  enabled: "no"
+proxy_service:
+  enabled: "no"
+ssh_service:
+  enabled: "yes"
+EOF
+agent_config_safe example.com
+if agent_config_safe other.example.com; then exit 1; fi
+ok 'agent recovery validates endpoint and SSH-only config'
+read_join_token(){ printf '%s' fresh-token >"$TMP/join-token"; }
+agent_retry_token example.com
+[[ $(cat "$TOKEN_FILE") == fresh-token && $(cat "$DATA/host_uuid") == identity ]]
+grep -Fxq 'restart teleport' "$scratch/systemctl"
+ok 'token retry preserves agent identity'
+# Never reset an auth backend or a completed deployment.
+mkdir "$DATA/backend"
+if agent_archive_pending; then exit 1; fi
+[[ -d $DATA/backend && -f $CONF ]]
+rmdir "$DATA/backend"
+printf '%s\n' agent >"$STATE/role"
+if agent_archive_pending; then exit 1; fi
+rm "$STATE/role"
+ok 'auth backend and completed deployment protected'
+systemctl(){
+  if [[ $1 == is-active ]]; then return 1; fi
+  printf '%s\n' "$*" >>"$scratch/systemctl"
+}
+ask(){ ANSWER=y; }
+agent_archive_pending
+[[ ! -e $CONF && ! -e $DATA && ! -e $TOKEN_FILE ]]
+archives=("$STATE"/agent-recovery.*)
+[[ ${#archives[@]} == 1 && -f ${archives[0]}/config.yaml && -f ${archives[0]}/data/host_uuid && -f ${archives[0]}/join-token ]]
+ok 'pending agent archive preserves configuration token and data'
+# Reproduce the user's manually deleted configuration case.
+mkdir "$DATA"
+touch "$DATA/host_uuid"
+agent_archive_pending
+[[ ! -e $DATA ]]
+archives=("$STATE"/agent-recovery.*)
+[[ ${#archives[@]} == 2 ]]
+pending_agent
+ok 'pending agent can recover with missing config and residual data'
 printf '%s tests passed\n' "$count"
