@@ -61,7 +61,19 @@ validate_and_copy() {
 }
 tag=
 connect_tag=unavailable
-while IFS=
+while IFS=$'\t' read -r package release_tag version rpm_name deb_name rpm_sha deb_sha; do
+    gh release download "$release_tag" --repo "$GITHUB_REPOSITORY" \
+        --pattern "$rpm_name" --pattern "$deb_name" --dir "$work/downloads"
+    printf '%s  %s\n' "$rpm_sha" "$rpm_name" "$deb_sha" "$deb_name" > "$work/sha256.txt"
+    (cd "$work/downloads" && sha256sum --check "$work/sha256.txt")
+    validate_and_copy "$package" "$version" "$rpm_name" "$deb_name"
+    case "$package" in
+      teleport) tag="$release_tag";;
+      teleport-connect) connect_tag="$release_tag";;
+      *) exit 1;;
+    esac
+done < "$work/selected.tsv"
+[[ -n "$tag" ]] || { echo 'No Server release selected' >&2; exit 1; }
 
 createrepo_c --quiet "$rpm_dir"
 (
@@ -106,76 +118,6 @@ cat > "$out/index.html" <<HTML
 <p>Teleport Server: <strong>${tag}</strong></p>
 <p>Teleport Connect: <strong>${connect_tag}</strong></p>
 <p>Available Linux x86_64 / amd64 packages are indexed independently.</p>
-<p><a href="tp.sh">Interactive deployment script (tp.sh)</a>.</p>
-<p>Signed metadata: <a href="apt/dists/stable/InRelease">APT InRelease</a>,
-<a href="rpm/x86_64/repodata/repomd.xml">RPM repomd.xml</a>.</p>
-<p><a href="teleport-repo.asc">Public signing key</a> and
-<a href="signing-fingerprint.txt">its fingerprint</a>.</p>
-<p><a href="LICENSE-TELEPORT">Teleport Community Edition License (reference)</a>.</p></html>
-HTML
-
-# Keep only the latest packages to remain below the 1 GiB Pages deployment limit.
-bytes="$(du -sb "$out" | awk '{print $1}')"
-(( bytes < 850 * 1024 * 1024 )) || { echo "Refusing oversized Pages site: $bytes bytes" >&2; exit 1; }
-gpg --batch --verify "$rpm_dir/repodata/repomd.xml.asc" "$rpm_dir/repodata/repomd.xml"
-gpg --batch --verify "$apt_dir/dists/stable/Release.gpg" "$apt_dir/dists/stable/Release"
-gpg --batch --verify "$apt_dir/dists/stable/InRelease"
-echo "Signed Teleport repository for $tag; public key $fingerprint; site bytes=$bytes"
-\t' read -r package release_tag version rpm_name deb_name rpm_sha deb_sha; do
-    gh release download "$release_tag" --repo "$GITHUB_REPOSITORY" \
-        --pattern "$rpm_name" --pattern "$deb_name" --dir "$work/downloads"
-    printf '%s  %s\n' "$rpm_sha" "$rpm_name" "$deb_sha" "$deb_name" > "$work/sha256.txt"
-    (cd "$work/downloads" && sha256sum --check "$work/sha256.txt")
-    validate_and_copy "$package" "$version" "$rpm_name" "$deb_name"
-    case "$package" in
-      teleport) tag="$release_tag";;
-      teleport-connect) connect_tag="$release_tag";;
-      *) exit 1;;
-    esac
-done < "$work/selected.tsv"
-[[ -n "$tag" ]] || { echo 'No Server release selected' >&2; exit 1; }
-
-createrepo_c --quiet "$rpm_dir"
-(
-    cd "$apt_dir"
-    dpkg-scanpackages --arch amd64 pool/main /dev/null > dists/stable/main/binary-amd64/Packages
-    gzip -9 -c dists/stable/main/binary-amd64/Packages > dists/stable/main/binary-amd64/Packages.gz
-    apt-ftparchive \
-        -o 'APT::FTPArchive::Release::Origin=fLex0id' \
-        -o 'APT::FTPArchive::Release::Label=Teleport Managed Packages' \
-        -o 'APT::FTPArchive::Release::Suite=stable' \
-        -o 'APT::FTPArchive::Release::Codename=stable' \
-        -o 'APT::FTPArchive::Release::Architectures=amd64' \
-        -o 'APT::FTPArchive::Release::Components=main' \
-        release dists/stable > "$work/Release"
-    # Written outside the scanned directory so it does not list its own hash.
-    mv "$work/Release" dists/stable/Release
-)
-
-sign() {
-    gpg --batch --yes --pinentry-mode loopback --passphrase-file "$work/signing.pass" \
-        --local-user "$fingerprint" "$@"
-}
-sign --armor --detach-sign \
-    --output "$rpm_dir/repodata/repomd.xml.asc" "$rpm_dir/repodata/repomd.xml"
-sign --clearsign \
-    --output "$apt_dir/dists/stable/InRelease" "$apt_dir/dists/stable/Release"
-sign --armor --detach-sign \
-    --output "$apt_dir/dists/stable/Release.gpg" "$apt_dir/dists/stable/Release"
-gpg --armor --export "$fingerprint" > "$out/teleport-repo.asc"
-printf '%s\n' "$fingerprint" > "$out/signing-fingerprint.txt"
-printf '%s\n' "$tag" > "$out/current-release.txt"
-install -m 0644 "$(dirname "${BASH_SOURCE[0]}")/LICENSE-TELEPORT" "$out/LICENSE-TELEPORT"
-bash -n "$(dirname "${BASH_SOURCE[0]}")/deploy-teleport.sh"
-install -m 0644 "$(dirname "${BASH_SOURCE[0]}")/deploy-teleport.sh" "$out/tp.sh"
-bash -n "$(dirname "${BASH_SOURCE[0]}")/install-repo.sh"
-install -m 0644 "$(dirname "${BASH_SOURCE[0]}")/install-repo.sh" "$out/install-repo.sh"
-touch "$out/.nojekyll"
-cat > "$out/index.html" <<HTML
-<!doctype html><html lang="en"><meta charset="utf-8"><title>Teleport packages</title>
-<h1>fLex0id Teleport package repository</h1>
-<p>Currently published release: <strong>${tag}</strong></p>
-<p>Teleport Server and Teleport Connect are indexed for Linux x86_64 / amd64.</p>
 <p><a href="tp.sh">Interactive deployment script (tp.sh)</a>.</p>
 <p>Signed metadata: <a href="apt/dists/stable/InRelease">APT InRelease</a>,
 <a href="rpm/x86_64/repodata/repomd.xml">RPM repomd.xml</a>.</p>
