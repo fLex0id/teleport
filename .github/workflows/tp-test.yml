@@ -23,3 +23,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq ufw iptables iproute2
       - run: sudo unshare --mount --net --propagation private bash tests/tp-test-ufw.sh
+  firewalld:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq firewalld iproute2
+      - run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted bash tests/tp-test-firewalld-real.sh

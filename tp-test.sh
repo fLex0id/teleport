@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-VERSION=2.2.5-test.1
+VERSION=2.2.5-test.2
 BASE=https://flex0id.github.io/teleport
 REPO_HOST=flex0id.github.io
 REPO_IPS=(185.199.108.153 185.199.109.153 185.199.110.153 185.199.111.153)
@@ -136,6 +136,8 @@ detect(){
   [[ $(uname -m) == x86_64 ]] || { fail 'Only x86_64 / amd64 packages are published.'; return 1; }
   [[ -d /run/systemd/system ]] || { fail 'systemd is required.'; return 1; }
   [[ -r /etc/os-release ]] || return 1
+  # /etc/os-release defines VERSION too; keep the installer version intact.
+  local VERSION
   . /etc/os-release
   case "$ID" in ubuntu|debian) PM=apt;; rocky|almalinux|rhel|centos) PM=dnf;; *) fail "Unsupported distribution: $ID"; return 1;; esac
   command -v "$PM" >/dev/null || return 1
@@ -697,15 +699,27 @@ ufw_verify_chain(){
 }
 ssh_note(){ say "$*"; printf '%s %s\n' "$(date -Is)" "$*" >>"$LOG" || :; }
 ssh_journal(){
-  local file=$1 entry=$2
-  if ! grep -Fxq -- "$entry" "$file"; then
-    printf '%s\n' "$entry" >>"$file" && sync -f "$file" || return 1
+  local file=$1 entry tmp
+  shift
+  local -a missing=()
+  [[ -f $file ]] || return 1
+  for entry in "$@"; do
+    if ! grep -Fxq -- "$entry" "$file"; then missing+=("$entry"); fi
+  done
+  ((${#missing[@]})) || return 0
+  # Persist a whole batch of intents before any firewall mutation.
+  # Atomic rename prevents partial journal lines after an interrupted write.
+  tmp=$(mktemp "$file.new.XXXXXX") || return 1
+  if ! { cat "$file" >"$tmp" && printf '%s\n' "${missing[@]}" >>"$tmp" &&
+         sync "$tmp" && mv -f "$tmp" "$file" && sync "$(dirname "$file")"; }; then
+    rm -f "$tmp"; return 1
   fi
 }
 ssh_phase(){
   local backup=$1 value=$2
   printf '%s\n' "$value" >"$backup/phase.new" &&
-    mv -f "$backup/phase.new" "$backup/phase" && sync -f "$backup"
+    sync "$backup/phase.new" &&
+    mv -f "$backup/phase.new" "$backup/phase" && sync "$backup"
 }
 ufw_lockdown(){
   local backup=$1; shift
@@ -758,7 +772,8 @@ fw_apply(){
   local backup=$1; shift
   local snapshot scope zone rank kind value port
   local -A present=()
-  local -a zones=() opts=() adds=() removes=()
+  local -a zones=() opts=() adds=() removes=() journal=()
+  local remove_ssh
   snapshot=$(fw_snapshot runtime && fw_snapshot permanent) || return 1
   while read -r scope zone rank kind value; do
     [[ -n $scope && $zone =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
@@ -769,23 +784,25 @@ fw_apply(){
   while read -r rank zone scope; do
     index=$((index+1))
     opts=("--zone=$zone"); [[ $scope != permanent ]] || opts+=(--permanent)
-    adds=(); removes=()
+    adds=(); removes=(); journal=(); remove_ssh=0
     ssh_note "[firewalld $index/$total] $zone ($scope)"
     for port in "$@"; do
       if [[ ! ${present["$scope $zone reject $port"]+yes} ]]; then
-        ssh_journal "$backup/firewall" "rich $zone $port $scope" || return 1
+        journal+=("rich $zone $port $scope")
         adds+=("--add-rich-rule=$(fw_rule "$port")")
       fi
       if [[ ${present["$scope $zone port $port/tcp"]+yes} ]]; then
-        ssh_journal "$backup/firewall" "firewalld $zone $port $scope" || return 1
+        journal+=("firewalld $zone $port $scope")
         removes+=("--remove-port=$port/tcp")
       fi
     done
-    if ((${#adds[@]})); then firewall-cmd "${opts[@]}" "${adds[@]}" || return 1; fi
     if [[ " $* " == *" 22 "* && ${present["$scope $zone service ssh"]+yes} ]]; then
-      ssh_journal "$backup/firewall" "firewalld $zone service:ssh $scope" || return 1
-      firewall-cmd "${opts[@]}" --remove-service=ssh || return 1
+      journal+=("firewalld $zone service:ssh $scope"); remove_ssh=1
     fi
+    if ((${#journal[@]}==0)); then continue; fi
+    ssh_journal "$backup/firewall" "${journal[@]}" || return 1
+    if ((${#adds[@]})); then firewall-cmd "${opts[@]}" "${adds[@]}" || return 1; fi
+    if ((remove_ssh)); then firewall-cmd "${opts[@]}" --remove-service=ssh || return 1; fi
     if ((${#removes[@]})); then firewall-cmd "${opts[@]}" "${removes[@]}" || return 1; fi
   done < <(printf '%s\n' "${zones[@]}" | sort -k1,1n -k2,2 -k3,3r)
   fw_verify "$@" || return 1
@@ -992,7 +1009,8 @@ ssh_lockdown(){
     done
     printf '%s\n' "${ports[@]}" >"$stage/ports" || return 1
     ssh_phase "$stage" pending || return 1
-    mv -T "$stage" "$backup" && sync -f "$STATE" || return 1
+    sync "$stage/units" "$stage/ports" "$stage/firewall" &&
+      mv -T "$stage" "$backup" && sync "$STATE" || return 1
   elif [[ ! -s $backup/ports ]]; then
     printf '%s\n' "${ports[@]}" >"$backup/ports.new" && mv "$backup/ports.new" "$backup/ports" || return 1
   fi
@@ -1036,12 +1054,49 @@ ssh_lockdown(){
   ssh_note "[5/5] [OK] OpenSSH disabled; firewall backend: $backend"
   say 'Test a NEW Teleport session. Recovery: menu 8 -> 2. Repeat 8 -> 1 to reconcile.'
 }
+ssh_status(){
+  local backup unit port phase ufw_status
+  local -a units=() ports=()
+  backup=$(ssh_state)
+  if [[ -d $backup ]]; then
+    phase=$(cat "$backup/phase" 2>/dev/null || echo legacy)
+    say "Recovery backup: $backup ($phase)"
+    if [[ -s $backup/units ]]; then mapfile -t units < <(awk '{print $1}' "$backup/units"); fi
+    if [[ -s $backup/ports ]]; then mapfile -t ports <"$backup/ports"; fi
+  else say 'Recovery backup: none'; fi
+  if ((${#units[@]}==0)); then mapfile -t units < <(ssh_units); fi
+  if ((${#ports[@]}==0)); then mapfile -t ports < <(ssh_ports | awk '/^[0-9]+$/ && $1>0 && $1<=65535' | sort -nu); fi
+  for unit in "${units[@]}" teleport; do
+    say "$unit: $(systemctl is-enabled "$unit" 2>/dev/null || :) / $(systemctl is-active "$unit" 2>/dev/null || :)"
+  done
+  say "Detected OpenSSH ports: ${ports[*]:-unknown}"
+  for port in "${ports[@]}"; do
+    [[ $port =~ ^[0-9]+$ ]] || continue
+    ss -Hltpn "( sport = :$port )" || :
+  done
+  if ((${#ports[@]})); then
+    if systemctl is-active --quiet firewalld; then
+      if fw_verify "${ports[@]}"; then say 'Firewalld: PASS (all zones, runtime and permanent)'
+      else say 'Firewalld: incomplete or not configured by this installer'; fi
+    elif command -v ufw >/dev/null; then
+      ufw_status=$(ufw status 2>/dev/null || :)
+      if grep -q '^Status: active' <<<"$ufw_status"; then
+        if ufw_verify_chain iptables ufw-before-input "${ports[@]}" &&
+          { ! ufw_ipv6 || ufw_verify_chain ip6tables ufw6-before-input "${ports[@]}"; }; then
+          say 'UFW: PASS (active managed chains)'
+        else say 'UFW: incomplete or not configured by this installer'; fi
+      else say 'UFW: inactive or unavailable'; fi
+    else say 'Firewall: no active supported backend'; fi
+  fi
+  say 'All TCP listeners:'
+  ss -Hltpn || :
+}
 ssh_menu(){
   while :; do
     say 'OpenSSH management (Teleport remains enabled)'
-    say '1 Disable OpenSSH / close SSH ports'
+    say '1 Disable OpenSSH / close SSH ports (resume / reconcile)'
     say '2 Restore original OpenSSH settings'
-    say '3 Show OpenSSH listeners and units'
+    say '3 Status / verify OpenSSH and firewall'
     say '0 Back'
     choice 'Select [0]:' 0 3
     case "$ANSWER" in
@@ -1049,7 +1104,7 @@ ssh_menu(){
       1) ssh_lockdown || say 'OpenSSH lockdown incomplete. Backup retained; repeat 1 or choose 2 from VNC.'
          SSH_PENDING=0;;
       2) yesno 'Restore saved OpenSSH settings?' && ssh_restore_guarded || :;;
-      3) ssh_units; ss -Hltpn || :;;
+      3) ssh_status;;
     esac
   done
 }

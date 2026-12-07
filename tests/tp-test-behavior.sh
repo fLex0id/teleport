@@ -13,6 +13,12 @@ for a in '' 256.1.1.1 1.2.3 1.2.3.4.5 1.2.3.-1 '1.2.3.4;id'; do reject ip_ok "$a
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 LOG=$scratch/log
+# The installer version must survive reading OS metadata.
+if [[ -d /run/systemd/system && -r /etc/os-release ]]; then
+  detect
+  [[ $VERSION == 2.2.5-test.2 ]]
+  ok 'installer version survives os-release detection'
+fi
 run 'Success status' true; ok 'run preserves successful status'
 if run 'Failure status' false; then exit 1; fi; ok 'run preserves failed status'
 responses=(bad 8 2); idx=0
