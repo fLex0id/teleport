@@ -2,7 +2,7 @@
 # Run exclusively inside a dedicated mount + network namespace.
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
-source ./deploy-teleport.sh
+source ./tp.sh
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 LOG=$scratch/log

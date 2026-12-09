@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]] || { echo 'Requires disposable hosted CI runner'; exit 1; }
 cd "$(dirname "$0")/.."
-source ./tp-test.sh
+source ./tp.sh
 scratch=$(mktemp -d)
 LOG=$scratch/log
 server_pid=

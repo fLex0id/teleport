@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
-source ./deploy-teleport.sh
+source ./tp.sh
 count=0
 ok(){ count=$((count+1)); printf 'PASS %s\n' "$1"; }
 accept(){ local fn=$1 value=$2; "$fn" "$value" || { echo "Unexpected rejection: $value"; exit 1; }; ok "$fn accepts $value"; }

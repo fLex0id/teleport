@@ -2,14 +2,13 @@ name: Validate Teleport deployment script
 on:
   push:
     paths:
-      - deploy-teleport.sh
+      - tp.sh
       - install-repo.sh
       - setup-publisher.sh
       - build-repo.sh
       - select-releases.py
-      - tests/release-selection-test.py
-      - tests/deploy-test.sh
-      - tests/ufw-integration.sh
+      - 'tests/**'
+      - 'gateway/**'
       - .github/workflows/deploy-tests.yml
   workflow_dispatch:
 permissions:
@@ -19,8 +18,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - run: bash -n deploy-teleport.sh && bash -n tp-test.sh && cmp deploy-teleport.sh tp-test.sh && bash -n tests/deploy-test.sh && bash -n tests/ufw-integration.sh
-      - run: shellcheck --severity=error deploy-teleport.sh tp-test.sh tests/deploy-test.sh tests/ufw-integration.sh
+      - run: bash -n tp.sh && bash -n tests/deploy-test.sh && bash -n tests/ufw-integration.sh
+      - run: shellcheck --severity=error tp.sh tests/deploy-test.sh tests/ufw-integration.sh
       - run: shellcheck --severity=warning install-repo.sh setup-publisher.sh build-repo.sh
   behavior:
     runs-on: ubuntu-24.04
@@ -28,7 +27,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml
       - run: bash tests/deploy-test.sh
-      - run: bash tests/tp-test-behavior.sh && bash tests/tp-test-firewalld.sh
+      - run: bash tests/behavior.sh && bash tests/firewalld.sh
       - run: python3 -I tests/release-selection-test.py
   ufw-integration:
     runs-on: ubuntu-24.04

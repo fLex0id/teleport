@@ -28,7 +28,7 @@ class ExportTest(unittest.TestCase):
         for bad in ("https://example.com", "example.com;id", "example.com:443"):
             with self.assertRaises(ValueError):
                 register.payload("hytr-server", [bad])
-        source = (root / "deploy-teleport.sh").read_text()
+        source = (root / "tp.sh").read_text()
         for file in ("cert-sync.py", "register.py"):
             self.assertIn((root / "gateway" / file).read_text().strip(), source)
         generator = source.split("<<'TP_GATEWAY_CONFIG' || return 1\n", 1)[1].split("\nTP_GATEWAY_CONFIG", 1)[0]
