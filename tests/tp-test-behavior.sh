@@ -261,6 +261,13 @@ EOF
 agent_config_safe example.com
 if agent_config_safe other.example.com; then exit 1; fi
 ok 'agent recovery validates endpoint and SSH-only config'
+# Recovery must validate the exact custom Proxy port, not silently revert to 443.
+printf '8443\n' >>"$STATE/deployment.pending"
+if agent_config_safe example.com; then echo 'Unexpectedly accepted incorrect saved proxy port' >&2; exit 1; fi
+sed -i 's/example.com:443/example.com:8443/' "$CONF"
+agent_config_safe example.com
+[[ $(deployment_port) == 8443 ]]
+ok 'agent recovery validates custom Proxy TCP port'
 read_join_token(){ printf '%s' fresh-token >"$TMP/join-token"; }
 agent_retry_token example.com
 [[ $(cat "$TOKEN_FILE") == fresh-token && $(cat "$DATA/host_uuid") == identity ]]
