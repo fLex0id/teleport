@@ -272,3 +272,5 @@ archives=("$STATE"/agent-recovery.*)
 pending_agent
 ok 'pending agent can recover with missing config and residual data'
 printf '%s tests passed\n' "$count"
+
+python3 -I tests/gateway-cert-test.py
