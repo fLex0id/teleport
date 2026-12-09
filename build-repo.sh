@@ -122,6 +122,8 @@ cat > "$out/index.html" <<HTML
 <p><a href="tp.sh">Скачать основной tp.sh</a> (Teleport Server / SSH Agent).</p>
 <pre>curl -4fLO https://flex0id.github.io/teleport/tp.sh
 bash -n tp.sh &amp;&amp; bash tp.sh</pre>
+<h2>Выбор TCP-порта Teleport</h2>
+<p>Во время установки выберите порт Proxy (по умолчанию 443/TCP; для туннелей можно освободить 443, выбрав 8443/TCP). Для нестандартного порта сертификат выпускается Certbot через HTTP-01 на TCP/80 с автоматическим продлением либо используется готовый PEM. Встроенный ACME Teleport требует 443. SSH-агенты подключаются к указанному порту.</p>
 <h2>Отключение OpenSSH: меню 8</h2>
 <p>Сначала проверьте реальный вход через Teleport и независимую VNC-консоль. 8 → 1 отключает OpenSSH service/socket, блокирует обнаруженные SSH-порты, а в firewalld удаляет сервис ssh во всех зонах (runtime и permanent), включая нестандартный порт sshd. Работоспособность Teleport сохраняется.</p>
 <p>8 → 3 — состояние OpenSSH и firewall, в том числе оставшиеся SSH-сеансы; 8 → 2 — восстановление исходных настроек. Действующие SSH-сеансы не разрываются принудительно. Подробнее: <a href="https://github.com/fLex0id/teleport#отключение-прямого-openssh">инструкция</a>.</p>

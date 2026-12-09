@@ -540,8 +540,23 @@ open_proxy_port(){
   else say "Ensure TCP/$port is allowed by host/provider firewall."; fi
 }
 # For custom proxy ports use ACME HTTP-01 on TCP/80; built-in Teleport ACME needs 443.
+open_acme_http_port(){
+  # HTTP-01 renewal needs incoming TCP/80 every time, not only at issuance.
+  if systemctl is-active --quiet firewalld; then
+    local iface zone
+    iface=$(ip -4 route show default | awk 'NR==1{for(i=1;i<NF;i++)if($i=="dev"){print $(i+1);exit}}')
+    zone=$(firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null || firewall-cmd --get-default-zone)
+    run 'Allow HTTP-01 TCP/80 in firewalld' firewall-cmd --zone="$zone" --add-service=http &&
+    run 'Persist HTTP-01 TCP/80 in firewalld' firewall-cmd --permanent --zone="$zone" --add-service=http
+  elif command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
+    run 'Allow HTTP-01 TCP/80 in UFW' ufw allow 80/tcp
+  else
+    say 'Ensure TCP/80 is allowed by provider firewall for issuance and renewal.'
+  fi
+}
 certbot_issue(){
   local host=$1 email=$2 unit certbot_bin hook
+  open_acme_http_port || return 1
   if [[ $PM == apt ]]; then
     run 'Install certbot' env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y certbot || return 1
   else
