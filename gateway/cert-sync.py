@@ -66,12 +66,27 @@ def export_one(registry, store, out, hooks):
     if not DOMAIN.fullmatch(domain):
         raise ValueError("invalid DNS name")
     gid = grp.getgrnam(config.get("group", "root")).gr_gid
+    sans = config.get("sans", [])
+    if not isinstance(sans, list) or any(not isinstance(d, str) or not DOMAIN.fullmatch(d) for d in sans):
+        raise ValueError("invalid alternate DNS names")
+    names = {domain, *sans}
     resolver = config.get("resolver", "public")
     records = store.get(resolver, {}).get("Certificates") or []
-    found = [r for r in records if domain in [r.get("domain", {}).get("main"), *(r.get("domain", {}).get("sans") or [])]]
-    if len(found) != 1:
-        raise ValueError(f"expected exactly one ACME certificate for {domain}; got {len(found)}")
-    cert, key = validated_pair(found[0], domain)
+    def record_names(record):
+        d = record.get("domain", {})
+        return {d.get("main"), *(d.get("sans") or [])}
+    found = [r for r in records if names <= record_names(r)]
+    found.sort(key=lambda r: len(record_names(r)))
+    for candidate in found:
+        try:
+            cert, key = validated_pair(candidate, domain)
+            for alternate in sans:
+                validated_pair(candidate, alternate)
+            break
+        except (ValueError, KeyError, subprocess.SubprocessError):
+            continue
+    else:
+        raise ValueError(f"no valid certificate covering all names for {domain}")
     digest = hashlib.sha256(cert + b"\0" + key).hexdigest()
     dest = out / name
     dest.mkdir(mode=0o750, exist_ok=True)

@@ -38,7 +38,11 @@ Traefik передаёт TLS по SNI на 127.0.0.1:10443. Сертификат
 Сайт размещается в /etc/traefik/site. HTTP/3 не включён.
 Независимые сервисы могут регистрировать потребителя сертификата в
 /etc/traefik/consumers.d/NAME.json (domain, group, resolver=public)
-и исполняемый root-only хук /etc/traefik/hooks.d/NAME.
+и исполняемый root-only хук /etc/traefik/hooks.d/NAME. Для автоматической
+регистрации и запроса сертификата предусмотрена команда
+`tp-gateway-cert register NAME DOMAIN [SAN...]`.
+Удаление регистрации: `tp-gateway-cert unregister NAME` (после остановки
+соответствующего потребителя). Общий шлюз и сертификаты других служб сохраняются.
 Пара PEM доступна в /etc/traefik/certificates/NAME/current/.
 Прямую миграцию существующего кластера этот режим пока не выполняет.
 Перед использованием на рабочем узле требуется испытание на тестовом VPS.

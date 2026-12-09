@@ -14,6 +14,37 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 class ExportTest(unittest.TestCase):
+    def test_registration_and_embedded_modules(self):
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("register", root / "gateway" / "register.py")
+        register = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(register)
+        cfg, route = register.payload("hytr-server", ["vpn.example.com", "www.example.com"])
+        self.assertEqual(cfg["sans"], ["www.example.com"])
+        self.assertEqual(route["http"]["routers"]["cert-hytr-server"]["tls"]["domains"][0]["main"], "vpn.example.com")
+        for bad in ("teleport", "../bad", "name;id"):
+            with self.assertRaises(ValueError):
+                register.payload(bad, ["example.com"])
+        for bad in ("https://example.com", "example.com;id", "example.com:443"):
+            with self.assertRaises(ValueError):
+                register.payload("hytr-server", [bad])
+        source = (root / "deploy-teleport.sh").read_text()
+        for file in ("cert-sync.py", "register.py"):
+            self.assertIn((root / "gateway" / file).read_text().strip(), source)
+        generator = source.split("<<'TP_GATEWAY_CONFIG' || return 1\n", 1)[1].split("\nTP_GATEWAY_CONFIG", 1)[0]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            (path / "dynamic").mkdir()
+            (path / "consumers.d").mkdir()
+            subprocess.run(["python3", "-c", generator, "tp.example.com", "example.com", "a@example.com", temp], check=True)
+            static = json.loads((path / "traefik.yml").read_text())
+            self.assertEqual(static["entryPoints"], {"websecure": {"address": ":443"}})
+            self.assertEqual(static["certificatesResolvers"]["public"]["acme"]["tlsChallenge"], {})
+            config = json.loads((path / "dynamic" / "teleport.yml").read_text())
+            self.assertEqual(config["tcp"]["routers"]["tp"]["tls"], {"passthrough": True})
+            self.assertEqual(config["tcp"]["services"]["tp"]["loadBalancer"]["servers"][0]["address"], "127.0.0.1:10443")
+            self.assertNotIn("http3", static["entryPoints"]["websecure"])
+
     def test_export_and_retry(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
