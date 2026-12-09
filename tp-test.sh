@@ -48,11 +48,11 @@ ask_proxy_port(){
   while :; do
     ask "Teleport Proxy TCP port [$default]:"
     ANSWER=${ANSWER:-$default}
-    if port_ok "$ANSWER" && (( 10#$ANSWER >= 1024 )) &&
+    if port_ok "$ANSWER" && (( 10#$ANSWER == 443 || 10#$ANSWER >= 1024 )) &&
        [[ ! " 3022 3023 3024 3025 3080 " == *" $ANSWER "* ]]; then
       return 0
     fi
-    say 'Use a free TCP port 1024..65535; 3022-3025 and 3080 are reserved for Teleport internals.'
+    say 'Use TCP/443 or a free TCP port 1024..65535; 3022-3025 and 3080 are reserved for Teleport internals.'
   done
 }
 domain_ok(){ ! ip_ok "$1" && [[ $1 =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ && $(printf %s "$1" | wc -c) -le 253 ]]; }
