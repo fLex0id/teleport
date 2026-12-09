@@ -3,6 +3,7 @@ on:
   push:
     paths:
       - tp-test.sh
+      - deploy-teleport.sh
       - tests/tp-test-*.sh
       - .github/workflows/tp-test.yml
   workflow_dispatch:

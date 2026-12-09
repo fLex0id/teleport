@@ -10,13 +10,28 @@ for d in teleport.example.com a.b example.co.uk a-1.example.com; do accept domai
 for d in '' localhost 'https://example.com' 'example.com:443' 'a..b' '-a.example.com' 'a-.example.com' 'a.example.com/path' 'a.example.com;id'; do reject domain_ok "$d"; done
 for a in 0.0.0.0 9.9.9.9 255.255.255.255 149.112.112.112; do accept ip_ok "$a"; done
 for a in '' 256.1.1.1 1.2.3 1.2.3.4.5 1.2.3.-1 '1.2.3.4;id'; do reject ip_ok "$a"; done
+for p in 1 443 8443 10443 65535; do accept port_ok "$p"; done
+for p in '' 0 000 065536 65536 443x -1 22/tcp; do reject port_ok "$p"; done
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 LOG=$scratch/log
+STATE=$scratch/port-state
+mkdir -p "$STATE"
+deployment_begin agent teleport.example.com 8443
+[[ $(deployment_port) == 8443 ]]
+rm "$STATE/deployment.pending"
+deployment_begin agent teleport.example.com
+[[ $(deployment_port) == 443 ]]
+rm -rf "$STATE"
+ok 'pending deployment stores custom proxy port and supports legacy default'
+UI_RESET= UI_BOLD= UI_CYAN= UI_BLUE= UI_GREEN= UI_YELLOW= UI_MAGENTA=
+ui_init
+[[ -z $UI_CYAN && -z $UI_RESET ]]
+ok 'menu supports no-color/non-interactive terminal'
 # The installer version must survive reading OS metadata.
 if [[ -d /run/systemd/system && -r /etc/os-release ]]; then
   detect
-  [[ $VERSION == 2.2.5-test.2 ]]
+  [[ $VERSION == 2.2.6 ]]
   ok 'installer version survives os-release detection'
 fi
 run 'Success status' true; ok 'run preserves successful status'
@@ -246,6 +261,13 @@ EOF
 agent_config_safe example.com
 if agent_config_safe other.example.com; then exit 1; fi
 ok 'agent recovery validates endpoint and SSH-only config'
+# Recovery must validate the exact custom Proxy port, not silently revert to 443.
+printf '8443\n' >>"$STATE/deployment.pending"
+if agent_config_safe example.com; then echo 'Unexpectedly accepted incorrect saved proxy port' >&2; exit 1; fi
+sed -i 's/example.com:443/example.com:8443/' "$CONF"
+agent_config_safe example.com
+[[ $(deployment_port) == 8443 ]]
+ok 'agent recovery validates custom Proxy TCP port'
 read_join_token(){ printf '%s' fresh-token >"$TMP/join-token"; }
 agent_retry_token example.com
 [[ $(cat "$TOKEN_FILE") == fresh-token && $(cat "$DATA/host_uuid") == identity ]]

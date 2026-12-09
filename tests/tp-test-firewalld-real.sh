@@ -78,3 +78,16 @@ fw_restore "$scratch/backup/firewall"
 cmp "$scratch/original" "$scratch/restored"
 ip netns exec tp-fw-peer python3 "$scratch/client.py" allow
 echo 'PASS real firewalld: exact managed state restored, prior rich rule and unrelated port preserved, TCP allowed'
+# A custom sshd port must still remove the firewalld SSH service in both scopes.
+fw_apply "$scratch/backup" 22222
+fw_verify 22222
+for scope in runtime permanent; do
+  opts=(--zone=public); [[ $scope != permanent ]] || opts+=(--permanent)
+  if firewall-cmd "${opts[@]}" --query-service=ssh; then
+    echo "SSH service still enabled in $scope despite custom sshd port" >&2; exit 1
+  fi
+done
+fw_restore "$scratch/backup/firewall"
+(fw_snapshot runtime; fw_snapshot permanent) | sort >"$scratch/restored"
+cmp "$scratch/original" "$scratch/restored"
+echo 'PASS real firewalld: no ssh service in runtime or permanent with custom SSH port'
