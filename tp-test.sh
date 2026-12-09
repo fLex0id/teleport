@@ -616,44 +616,66 @@ main_install(){
   existing_guard || return 1
   ask_domain 'Cluster FQDN (public DNS points to this host):'; CLUSTER=$ANSWER
   ask_node_name "$(hostname -s)"; local node=$ANSWER email cert key mode
-  choice 'TLS: 1 built-in ACME, 2 existing trusted certificate, 0 Cancel [1]:' 1 2; mode=$ANSWER
+  ask_proxy_port 443; CLUSTER_PORT=$ANSWER
+  say "Teleport will listen on TCP/$CLUSTER_PORT; TCP/443 stays untouched when another port is selected."
+  if [[ $CLUSTER_PORT == 443 ]]; then
+    say 'TLS: 1 built-in ACME (443 only)  2 existing PEM  3 certbot HTTP-01 (80/tcp)'
+    choice 'Certificate source [1]:' 1 3; mode=$ANSWER
+  else
+    say 'Built-in Teleport ACME requires public TCP/443 and is unavailable on custom ports.'
+    say 'TLS: 1 certbot HTTP-01 (80/tcp, automatic renewal)  2 existing PEM'
+    choice 'Certificate source [1]:' 1 2; mode=$ANSWER
+    [[ $mode != 1 ]] || mode=3
+  fi
   [[ $mode != 0 ]] || return 0
-  if [[ $mode == 1 ]]; then
+  if [[ $mode == 1 || $mode == 3 ]]; then
     while :; do ask 'ACME email:'; [[ $ANSWER =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] && { email=$ANSWER; break; }; say 'Invalid email.'; done
   else
     while :; do ask 'Absolute fullchain PEM path:'; cert=$ANSWER; [[ $cert == /* && -r $cert ]] && break; say 'File not readable.'; done
     while :; do ask 'Absolute private key PEM path:'; key=$ANSWER; [[ $key == /* && -r $key ]] && break; say 'File not readable.'; done
     openssl x509 -in "$cert" -noout -checkhost "$CLUSTER" | grep -q "does match certificate" || { fail "Certificate does not match $CLUSTER"; return 1; }
   fi
-  [[ -z $(ss -Hlt '( sport = :443 )') ]] || { fail 'TCP 443 is already in use.'; return 1; }
+  [[ -z $(ss -Hlt "( sport = :$CLUSTER_PORT )") ]] || { fail "TCP $CLUSTER_PORT is already in use."; return 1; }
+  if [[ $mode == 3 ]]; then
+    [[ -z $(ss -Hlt '( sport = :80 )') ]] || { fail 'TCP/80 is occupied: certbot standalone HTTP-01 cannot issue or renew. Use existing PEM certificates.'; return 1; }
+    say 'Certbot HTTP-01 requires TCP/80 reachable from the Internet for issuance and renewal.'
+  fi
   getent ahostsv4 "$CLUSTER" || { fail 'Cluster domain does not resolve.'; return 1; }
   time_check || return 1
-  yesno "Install cluster $CLUSTER with node $node?" || return 0
-  deployment_prepare cluster "$CLUSTER" || return 1
+  yesno "Install cluster $CLUSTER:$CLUSTER_PORT with node $node?" || return 0
+  deployment_prepare cluster "$CLUSTER" "$CLUSTER_PORT" || return 1
   install_package || return 1
-  local -a args=(configure --cluster-name="$CLUSTER" --public-addr="$CLUSTER:443" --roles=auth,proxy,node -o stdout)
+  if [[ $mode == 3 ]]; then
+    certbot_issue "$CLUSTER" "$email" || return 1
+    cert="/etc/letsencrypt/live/$CLUSTER/fullchain.pem"
+    key="/etc/letsencrypt/live/$CLUSTER/privkey.pem"
+  fi
+  local -a args=(configure --cluster-name="$CLUSTER" --public-addr="$CLUSTER:$CLUSTER_PORT" --roles=auth,proxy,node -o stdout)
   if [[ $mode == 1 ]]; then args+=(--acme --acme-email="$email"); else args+=(--cert-file="$cert" --key-file="$key"); fi
   teleport "${args[@]}" >"$TMP/cluster.yaml" || return 1
   # Use PyYAML from the distribution to edit structured configuration.
-  python3 -I - "$TMP/cluster.yaml" "$node" <<'PY' || return 1
+  python3 -I - "$TMP/cluster.yaml" "$node" "$CLUSTER" "$CLUSTER_PORT" <<'PY' || return 1
 import sys,yaml
-p,node=sys.argv[1:]
+p,node,host,port=sys.argv[1:]
 with open(p) as f: c=yaml.safe_load(f)
 c.setdefault('teleport',{})['nodename']=node
 c.setdefault('auth_service',{})['listen_addr']='127.0.0.1:3025'
 c['auth_service']['proxy_listener_mode']='multiplex'
 c.setdefault('ssh_service',{})['listen_addr']='127.0.0.1:3022'
+c.setdefault('proxy_service',{})['web_listen_addr']='0.0.0.0:'+port
+c['proxy_service']['public_addr']=host+':'+port
 with open(p,'w') as f: yaml.safe_dump(c,f,sort_keys=False)
 PY
   [[ ! -e $CONF ]] || { fail 'Package created a configuration; inspect manually.'; return 1; }
   teleport configure --test="$TMP/cluster.yaml" || return 1
   install -m 0600 "$TMP/cluster.yaml" "$CONF" || return 1
   if command -v restorecon >/dev/null; then restorecon "$CONF" || :; fi
-  open_https || return 1
+  open_proxy_port "$CLUSTER_PORT" || return 1
   run 'Enable Teleport' systemctl enable --now teleport || return 1
   wait_cluster || return 1
   deployment_finish cluster || return 1
-  say "[OK] Cluster ready: https://$CLUSTER"
+  say "[OK] Cluster ready: https://$CLUSTER:$CLUSTER_PORT"
+  say "Use: tsh --proxy=$CLUSTER:$CLUSTER_PORT login"
   yesno 'Create administrator now?' && admin || :
   yesno 'Create enrollment token now?' && token_menu || :
   ssh_offer
@@ -664,9 +686,10 @@ agent_install(){
     return $?
   fi
   existing_guard || return 1
-  ask_domain 'Main cluster FQDN:'; local proxy=$ANSWER node
+  ask_domain 'Main cluster FQDN:'; local proxy=$ANSWER node proxy_port
+  ask_proxy_port 443; proxy_port=$ANSWER
   ask_node_name "$(hostname -s)"; node=$ANSWER
-  curl -4fsS --max-time 15 "https://$proxy/webapi/ping" >"$TMP/ping.json" || { fail 'Trusted HTTPS to cluster unavailable.'; return 1; }
+  curl -4fsS --max-time 15 "https://$proxy:$proxy_port/webapi/ping" >"$TMP/ping.json" || { fail 'Trusted HTTPS to cluster unavailable.'; return 1; }
   local cluster_version repo_version
   cluster_version=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("server_version", ""))' <"$TMP/ping.json") || return 1
   repo_probe || return 1
@@ -680,11 +703,11 @@ agent_install(){
   say 'Enter a short-lived node token generated on the main server.'
   read_join_token || return 1
   time_check || return 1
-  yesno "Join $proxy as $node?" || return 0
-  deployment_prepare agent "$proxy" || return 1
+  yesno "Join $proxy:$proxy_port as $node?" || return 0
+  deployment_prepare agent "$proxy" "$proxy_port" || return 1
   install_package || return 1
   agent_store_token || return 1
-  teleport node configure --output="file://$TMP/agent.yaml" --proxy="$proxy:443" --token="$TOKEN_FILE" >/dev/null || return 1
+  teleport node configure --output="file://$TMP/agent.yaml" --proxy="$proxy:$proxy_port" --token="$TOKEN_FILE" >/dev/null || return 1
   python3 -I - "$TMP/agent.yaml" "$node" <<'PY' || return 1
 import sys,yaml
 p,node=sys.argv[1:]
