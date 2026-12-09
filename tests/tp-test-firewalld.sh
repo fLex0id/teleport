@@ -62,4 +62,18 @@ for scope in runtime permanent; do for zone in public home; do
   grep -Fxq 443/tcp "$scratch/$scope-$zone.ports"
   [[ ! -s $scratch/$scope-$zone.rich ]]
 done; done
+# A custom sshd port must NOT leave the firewalld SSH service allowed on port 22.
+if fw_verify 2222; then echo 'Unexpected SSH service allowance with a custom port' >&2; exit 1; fi
+fw_apply "$scratch/backup" 2222
+fw_verify 2222
+for scope in runtime permanent; do for zone in public home; do
+  if grep -Fxq ssh "$scratch/$scope-$zone.services"; then
+    echo "SSH service still allowed: $zone ($scope)" >&2; exit 1
+  fi
+done; done
+fw_restore "$scratch/backup/firewall"
+for scope in runtime permanent; do for zone in public home; do
+  grep -Fxq ssh "$scratch/$scope-$zone.services"
+done; done
+echo 'PASS firewalld custom-port-only lockdown also removes ssh service in every zone/scope'
 echo 'PASS firewalld partial failure, resume, no-op, multi-port batches and selective restore'

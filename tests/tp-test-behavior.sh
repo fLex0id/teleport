@@ -16,7 +16,7 @@ LOG=$scratch/log
 # The installer version must survive reading OS metadata.
 if [[ -d /run/systemd/system && -r /etc/os-release ]]; then
   detect
-  [[ $VERSION == 2.2.5-test.2 ]]
+  [[ $VERSION == 2.2.5 ]]
   ok 'installer version survives os-release detection'
 fi
 run 'Success status' true; ok 'run preserves successful status'

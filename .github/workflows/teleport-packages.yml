@@ -38,10 +38,14 @@ jobs:
       - name: Validate deployment before publication
         run: |
           bash -n deploy-teleport.sh
+          bash -n tp-test.sh
+          cmp deploy-teleport.sh tp-test.sh
           bash -n install-repo.sh
           sudo apt-get update -qq
           sudo apt-get install -y -qq python3-yaml
           bash tests/deploy-test.sh
+          bash tests/tp-test-behavior.sh
+          bash tests/tp-test-firewalld.sh
           python3 -I tests/release-selection-test.py
       - name: Validate real UFW before publication
         run: |

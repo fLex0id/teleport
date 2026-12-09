@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-VERSION=2.2.5-test.2
+VERSION=2.2.5
 BASE=https://flex0id.github.io/teleport
 REPO_HOST=flex0id.github.io
 REPO_IPS=(185.199.108.153 185.199.109.153 185.199.110.153 185.199.111.153)
@@ -796,7 +796,9 @@ fw_apply(){
         removes+=("--remove-port=$port/tcp")
       fi
     done
-    if [[ " $* " == *" 22 "* && ${present["$scope $zone service ssh"]+yes} ]]; then
+    # Firewalld SSH service is independent of the sshd configured port.
+    # Remove it from every zone (runtime and permanent), even for custom ports.
+    if [[ ${present["$scope $zone service ssh"]+yes} ]]; then
       journal+=("firewalld $zone service:ssh $scope"); remove_ssh=1
     fi
     if ((${#journal[@]}==0)); then continue; fi
@@ -824,7 +826,7 @@ fw_verify(){
         fail "Firewalld verification failed: $key TCP $port"; return 1
       fi
     done
-    if [[ " $* " == *" 22 "* && ${present["$key service ssh"]+yes} ]]; then
+    if [[ ${present["$key service ssh"]+yes} ]]; then
       fail "Firewalld verification failed: $key SSH service allowed"; return 1
     fi
   done
@@ -1049,10 +1051,24 @@ ssh_lockdown(){
     [[ -z $listeners ]] || { fail "TCP $port still listening."; return 1; }
   done
   systemctl is-active --quiet teleport || { fail 'Teleport is not active; use VNC recovery.'; return 1; }
+  ssh_active_sessions
   ssh_phase "$backup" complete || return 1
   SSH_PENDING=0
   ssh_note "[5/5] [OK] OpenSSH disabled; firewall backend: $backend"
   say 'Test a NEW Teleport session. Recovery: menu 8 -> 2. Repeat 8 -> 1 to reconcile.'
+}
+# Established sshd sessions may outlive a stopped listener; preserve and report them.
+ssh_active_sessions(){
+  local count
+  count=$(ss -Htnp state established 2>/dev/null | awk '/"sshd"/ { n++ } END { print n+0 }') || {
+    ssh_note '[WARN] Could not inspect established OpenSSH sessions.'
+    return 0
+  }
+  if ((count > 0)); then
+    ssh_note "[WARN] $count existing OpenSSH TCP session(s) remain active. Close them separately; new SSH listeners stay disabled."
+  else
+    ssh_note '[OK] No established OpenSSH TCP sessions detected.'
+  fi
 }
 ssh_status(){
   local backup unit port phase ufw_status
@@ -1088,6 +1104,7 @@ ssh_status(){
       else say 'UFW: inactive or unavailable'; fi
     else say 'Firewall: no active supported backend'; fi
   fi
+  ssh_active_sessions
   say 'All TCP listeners:'
   ss -Hltpn || :
 }
