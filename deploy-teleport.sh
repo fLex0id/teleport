@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-VERSION=2.2.6
+VERSION=2.3.0
 BASE=https://flex0id.github.io/teleport
 REPO_HOST=flex0id.github.io
 REPO_IPS=(185.199.108.153 185.199.109.153 185.199.110.153 185.199.111.153)
@@ -526,7 +526,7 @@ open_proxy_port(){
   port_ok "$port" || return 1
   if systemctl is-active --quiet firewalld; then
     local iface zone
-    iface=$(ip -4 route show default | awk 'NR==1{for(i=1;i<NF;i++)if($i=="dev"){print $(i+1);exit}}')
+    iface=$( { ip -4 route show default; ip -6 route show default; } | awk 'NR==1{for(i=1;i<NF;i++)if($i=="dev"){print $(i+1);exit}}')
     zone=$(firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null || firewall-cmd --get-default-zone)
     if [[ $port == 443 ]]; then
       run 'Allow HTTPS in active firewalld zone' firewall-cmd --zone="$zone" --add-service=https &&
@@ -627,13 +627,327 @@ token_menu(){
   say 'One-hour node enrollment token. Keep it private.'
   tctl tokens add --type=node --ttl=1h --format=text
 }
+# TP gateway owns TCP/443 only; independent services may use UDP/443.
+gateway_prepare(){
+  local host=$1 site=$2 email=$3 dir=/etc/traefik state=/var/lib/tp-gateway
+  local version=3.8.1
+  local digest=555c207423f39f74acc204f5e791b64e953959c6b9394c62a144361a259fdc40
+  domain_ok "$host" && domain_ok "$site" && [[ ${host,,} != "${site,,}" ]] || return 1
+  if [[ -e $dir && ! -f $state/managed ]]; then fail 'Unmanaged Traefik configuration exists; refusing overwrite.'; return 1; fi
+  if [[ -f $state/managed ]]; then
+    [[ $(cat "$state/managed") == "$host $site $email" ]] || { fail 'Gateway was initialized with different names or email.'; return 1; }
+  else
+    [[ -z $(ss -Hlt '( sport = :443 or sport = :10443 or sport = :18080 )') ]] || { fail 'TCP/443, 10443 or 18080 is occupied.'; return 1; }
+    [[ ! -e /usr/local/bin/traefik && ! -e /etc/systemd/system/traefik.service ]] || { fail 'Existing Traefik installation; refusing overwrite.'; return 1; }
+    install -d -m 0700 "$state" || return 1
+    printf '%s %s %s\n' "$host" "$site" "$email" >"$state/managed" || return 1
+  fi
+  install -d -m 0755 "$dir" "$dir/dynamic" "$dir/certificates" "$dir/site" /usr/local/lib/tp-gateway || return 1
+  install -d -m 0700 "$dir/consumers.d" "$dir/hooks.d" || return 1
+  curl -fsSL --proto '=https' --retry 3 --connect-timeout 15 --max-time 180 "https://github.com/traefik/traefik/releases/download/v$version/traefik_v${version}_linux_amd64.tar.gz" -o "$TMP/traefik.tar.gz" || return 1
+  printf '%s  %s\n' "$digest" "$TMP/traefik.tar.gz" | sha256sum -c - || return 1
+  tar -xOzf "$TMP/traefik.tar.gz" traefik >"$TMP/traefik" || return 1
+  install -m 0755 "$TMP/traefik" /usr/local/bin/traefik || return 1
+  cat >"$TMP/cert-sync.py" <<'TP_CERT_SYNC_PY'
+#!/usr/bin/env python3
+"""Export ACME certificates to explicitly registered local consumers."""
+import base64
+import fcntl
+import grp
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path("/etc/traefik")
+STORE = Path("/var/lib/tp-gateway/acme.json")
+OUT = ROOT / "certificates"
+ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}\Z")
+DOMAIN = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+
+def trusted(path, directory=False):
+    st = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    if not kind(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise ValueError(f"untrusted path: {path}")
+
+def openssl(*args, data):
+    return subprocess.run(["openssl", *args], input=data, check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=15).stdout
+
+def validated_pair(item, domain):
+    cert = base64.b64decode(item["certificate"], validate=True)
+    key = base64.b64decode(item["key"], validate=True)
+    if len(cert) > 1024 * 1024 or len(key) > 65536:
+        raise ValueError("certificate or key too large")
+    result = openssl("x509", "-noout", "-checkhost", domain, data=cert)
+    if b"does match certificate" not in result:
+        raise ValueError("certificate hostname mismatch")
+    openssl("x509", "-noout", "-checkend", "0", data=cert)
+    if openssl("x509", "-pubkey", "-noout", data=cert) != openssl("pkey", "-pubout", data=key):
+        raise ValueError("certificate and key mismatch")
+    return cert, key
+
+def atomic_write(path, data, mode=0o600):
+    fd, tmp = tempfile.mkstemp(prefix=".new-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+def export_one(registry, store, out, hooks):
+    trusted(registry)
+    name = registry.stem
+    if not ID.fullmatch(name):
+        raise ValueError("invalid consumer name")
+    config = json.loads(registry.read_text())
+    domain = config["domain"].lower()
+    if not DOMAIN.fullmatch(domain):
+        raise ValueError("invalid DNS name")
+    gid = grp.getgrnam(config.get("group", "root")).gr_gid
+    resolver = config.get("resolver", "public")
+    records = store.get(resolver, {}).get("Certificates") or []
+    found = [r for r in records if domain in [r.get("domain", {}).get("main"), *(r.get("domain", {}).get("sans") or [])]]
+    if len(found) != 1:
+        raise ValueError(f"expected exactly one ACME certificate for {domain}; got {len(found)}")
+    cert, key = validated_pair(found[0], domain)
+    digest = hashlib.sha256(cert + b"\0" + key).hexdigest()
+    dest = out / name
+    dest.mkdir(mode=0o750, exist_ok=True)
+    trusted(dest, True)
+    os.chown(dest, -1, gid)
+    os.chmod(dest, 0o750)
+    generation = dest / digest
+    if not generation.exists():
+        stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=dest))
+        try:
+            os.chown(stage, -1, gid)
+            atomic_write(stage / "fullchain.pem", cert, 0o640)
+            atomic_write(stage / "privkey.pem", key, 0o640)
+            for path in stage.iterdir():
+                os.chown(path, -1, gid)
+            os.chmod(stage, 0o750)
+            stage.rename(generation)
+        finally:
+            if stage.exists():
+                for path in stage.iterdir():
+                    path.unlink()
+                stage.rmdir()
+    trusted(generation, True)
+    for filename, expected in (("fullchain.pem", cert), ("privkey.pem", key)):
+        path = generation / filename
+        trusted(path)
+        if path.read_bytes() != expected:
+            raise ValueError("existing generation integrity mismatch")
+        os.chown(path, -1, gid)
+        os.chmod(path, 0o640)
+    os.chown(generation, -1, gid)
+    current = dest / "current"
+    if not current.is_symlink() or os.readlink(current) != digest:
+        pending = dest / ".current-new"
+        pending.unlink(missing_ok=True)
+        pending.symlink_to(digest)
+        os.replace(pending, current)
+    marker = dest / ".applied"
+    if marker.is_file() and marker.read_text() == digest:
+        return
+    hook = hooks / name
+    if hook.exists() or hook.is_symlink():
+        trusted(hook)
+        if not hook.stat().st_mode & stat.S_IXUSR:
+            raise ValueError("hook is not executable")
+        subprocess.run([str(hook), str(current / "fullchain.pem"), str(current / "privkey.pem")],
+                       check=True, timeout=60, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"})
+    atomic_write(marker, digest.encode("ascii"))
+    # Keep the current generation and the most recent predecessor.
+    older = sorted((p for p in dest.iterdir() if re.fullmatch(r"[a-f0-9]{64}", p.name)
+                    and p.name != digest and p.is_dir() and not p.is_symlink()),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
+    for path in older[1:]:
+        trusted(path, True)
+        for filename in ("fullchain.pem", "privkey.pem"):
+            (path / filename).unlink()
+        path.rmdir()
+
+def sync(root=ROOT, source=STORE, out=OUT):
+    registry = root / "consumers.d"
+    hooks = root / "hooks.d"
+    for path in (root, registry, hooks, out):
+        trusted(path, True)
+    lock = out / ".lock"
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        entries = sorted(registry.glob("*.json"))
+        if not entries:
+            return 0
+        # Traefik's file may briefly be incomplete while being updated. Timer retries.
+        if source.is_symlink() or not source.is_file() or source.stat().st_mode & 0o077:
+            raise ValueError("ACME storage must be a private regular file")
+        data = json.loads(source.read_text())
+        failed = False
+        for entry in entries:
+            try:
+                export_one(entry, data, out, hooks)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                # Do not log openssl output, certificate bytes, or private keys.
+                print(f"certificate export failed for {entry.stem}: {type(exc).__name__}", file=sys.stderr)
+                failed = True
+        return int(failed)
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        sys.exit("run as root")
+    sys.exit(sync())
+TP_CERT_SYNC_PY
+  install -m 0755 "$TMP/cert-sync.py" /usr/local/lib/tp-gateway/cert-sync.py || return 1
+  [[ -e $state/acme.json ]] || install -m 0600 /dev/null "$state/acme.json" || return 1
+  # JSON is a valid YAML subset; avoid interpolation of YAML or rule syntax.
+  python3 -I - "$host" "$site" "$email" "$dir" <<'TP_GATEWAY_CONFIG' || return 1
+import json, os, sys, tempfile
+from pathlib import Path
+host, site, email, path = sys.argv[1:]
+root = Path(path)
+def write(path, obj):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".tp-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f, indent=2)
+    os.replace(name, path)
+def http_router(domain, service):
+    return {"rule": "Host("+chr(96)+domain+chr(96)+")", "entryPoints":["websecure"],
+            "service": service, "tls":{"certResolver":"public"}}
+write(root/"traefik.yml", {
+    "entryPoints":{"websecure":{"address":":443"}},
+    "providers":{"file":{"directory":"/etc/traefik/dynamic","watch":True}},
+    "certificatesResolvers":{"public":{"acme":{"email":email,
+        "storage":"/var/lib/tp-gateway/acme.json","tlsChallenge":{}}}},
+    "log":{"level":"INFO"}})
+write(root/"dynamic"/"teleport.yml", {
+    "http":{"routers":{"tp-certificate":http_router(host,"noop@internal")}},
+    "tcp":{"routers":{"tp":{"rule":"HostSNI("+chr(96)+host+chr(96)+")",
+             "entryPoints":["websecure"],"service":"tp","tls":{"passthrough":True}}},
+           "services":{"tp":{"loadBalancer":{"servers":[{"address":"127.0.0.1:10443"}]}}}}})
+write(root/"dynamic"/"website.yml", {"http":{
+    "routers":{"tp-website":http_router(site,"tp-website")},
+    "services":{"tp-website":{"loadBalancer":{"servers":[{"url":"http://127.0.0.1:18080"}]}}}}})
+write(root/"consumers.d"/"teleport.json", {"domain":host,"group":"root","resolver":"public"})
+TP_GATEWAY_CONFIG
+  cat >"$TMP/site.html" <<'TP_SITE'
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Welcome</title><h1>Welcome</h1><p>This website is online.</p></html>
+TP_SITE
+  [[ -e $dir/site/index.html ]] || install -m 0644 "$TMP/site.html" "$dir/site/index.html" || return 1
+  cat >"$dir/hooks.d/teleport" <<'TP_HOOK'
+#!/bin/sh
+if systemctl is-active --quiet teleport.service; then
+    systemctl restart teleport.service
+fi
+TP_HOOK
+  chmod 0700 "$dir/hooks.d/teleport" || return 1
+  cat >/etc/systemd/system/traefik.service <<'TP_UNIT'
+[Unit]
+Description=TP TLS gateway (TCP only)
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=/usr/local/bin/traefik --configFile=/etc/traefik/traefik.yml
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tp-gateway
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target
+TP_UNIT
+  cat >/etc/systemd/system/tp-gateway-site.service <<'TP_UNIT'
+[Unit]
+Description=TP static HTTPS site backend
+After=network.target
+[Service]
+DynamicUser=true
+ExecStart=/usr/bin/python3 -m http.server 18080 --bind 127.0.0.1 --directory /etc/traefik/site
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target
+TP_UNIT
+  cat >/etc/systemd/system/tp-gateway-cert-sync.service <<'TP_UNIT'
+[Unit]
+Description=Export Traefik ACME certificates to registered consumers
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/tp-gateway/cert-sync.py
+UMask=0077
+TP_UNIT
+  cat >/etc/systemd/system/tp-gateway-cert-sync.path <<'TP_UNIT'
+[Unit]
+Description=Watch Traefik ACME storage
+[Path]
+PathChanged=/var/lib/tp-gateway/acme.json
+Unit=tp-gateway-cert-sync.service
+[Install]
+WantedBy=multi-user.target
+TP_UNIT
+  cat >/etc/systemd/system/tp-gateway-cert-sync.timer <<'TP_UNIT'
+[Unit]
+Description=Retry pending certificate export
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=2min
+Unit=tp-gateway-cert-sync.service
+[Install]
+WantedBy=timers.target
+TP_UNIT
+  systemctl daemon-reload || return 1
+  open_proxy_port 443 || return 1
+  run 'Start HTTPS gateway' systemctl enable --now tp-gateway-site.service traefik.service || return 1
+  run 'Enable certificate synchronization' systemctl enable --now tp-gateway-cert-sync.path tp-gateway-cert-sync.timer || return 1
+  local n
+  for n in {1..60}; do
+    systemctl start tp-gateway-cert-sync.service >/dev/null 2>&1 || :
+    if [[ -s $dir/certificates/teleport/current/fullchain.pem && -s $dir/certificates/teleport/current/privkey.pem ]] &&
+      openssl x509 -in "$dir/certificates/teleport/current/fullchain.pem" -noout -checkend 0 >/dev/null; then
+      return 0
+    fi
+    sleep 3
+  done
+  fail 'ACME certificate pending. Check DNS A/AAAA, inbound TCP/443, journalctl -u traefik and retry installation.'
+}
+
 main_install(){
   existing_guard || return 1
   ask_domain 'Cluster FQDN (public DNS points to this host):'; CLUSTER=$ANSWER
   ask_node_name "$(hostname -s)"; local node=$ANSWER email cert key mode
-  ask_proxy_port 443; CLUSTER_PORT=$ANSWER
+  local gateway=0 site= listen_host=0.0.0.0 listen_port
+  if yesno 'Install shared Traefik TCP/443 gateway (ACME without port 80)?'; then
+    gateway=1; CLUSTER_PORT=443; listen_host=127.0.0.1; listen_port=10443
+    ask_domain 'Separate public FQDN for static website:'; site=$ANSWER
+    [[ ${site,,} != "${CLUSTER,,}" ]] || { fail 'Website and Teleport need separate DNS names.'; return 1; }
+    getent ahosts "$site" >/dev/null || { fail 'Website DNS does not resolve.'; return 1; }
+  else
+    [[ ! -f /var/lib/tp-gateway/managed ]] || { fail 'Existing managed gateway; choose gateway mode to resume.'; return 1; }
+    ask_proxy_port 443; CLUSTER_PORT=$ANSWER; listen_port=$CLUSTER_PORT
+  fi
   say "Teleport will listen on TCP/$CLUSTER_PORT; TCP/443 stays untouched when another port is selected."
-  if [[ $CLUSTER_PORT == 443 ]]; then
+  if ((gateway)); then
+    mode=4
+  elif [[ $CLUSTER_PORT == 443 ]]; then
     say 'TLS: 1 built-in ACME (443 only)  2 existing PEM  3 certbot HTTP-01 (80/tcp)'
     choice 'Certificate source [1]:' 1 3; mode=$ANSWER
   else
@@ -643,23 +957,30 @@ main_install(){
     [[ $mode != 1 ]] || mode=3
   fi
   [[ $mode != 0 ]] || return 0
-  if [[ $mode == 1 || $mode == 3 ]]; then
+  if [[ $mode == 1 || $mode == 3 || $mode == 4 ]]; then
     while :; do ask 'ACME email:'; [[ $ANSWER =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] && { email=$ANSWER; break; }; say 'Invalid email.'; done
   else
     while :; do ask 'Absolute fullchain PEM path:'; cert=$ANSWER; [[ $cert == /* && -r $cert ]] && break; say 'File not readable.'; done
     while :; do ask 'Absolute private key PEM path:'; key=$ANSWER; [[ $key == /* && -r $key ]] && break; say 'File not readable.'; done
     openssl x509 -in "$cert" -noout -checkhost "$CLUSTER" | grep -q "does match certificate" || { fail "Certificate does not match $CLUSTER"; return 1; }
   fi
-  [[ -z $(ss -Hlt "( sport = :$CLUSTER_PORT )") ]] || { fail "TCP $CLUSTER_PORT is already in use."; return 1; }
+  if (( ! gateway )); then
+    [[ -z $(ss -Hlt "( sport = :$CLUSTER_PORT )") ]] || { fail "TCP $CLUSTER_PORT is already in use."; return 1; }
+  fi
   if [[ $mode == 3 ]]; then
     [[ -z $(ss -Hlt '( sport = :80 )') ]] || { fail 'TCP/80 is occupied: certbot standalone HTTP-01 cannot issue or renew. Use existing PEM certificates.'; return 1; }
     say 'Certbot HTTP-01 requires TCP/80 reachable from the Internet for issuance and renewal.'
   fi
-  getent ahostsv4 "$CLUSTER" || { fail 'Cluster domain does not resolve.'; return 1; }
+  getent ahosts "$CLUSTER" || { fail 'Cluster domain does not resolve.'; return 1; }
   time_check || return 1
   yesno "Install cluster $CLUSTER:$CLUSTER_PORT with node $node?" || return 0
   deployment_prepare cluster "$CLUSTER" "$CLUSTER_PORT" || return 1
   install_package || return 1
+  if ((gateway)); then
+    gateway_prepare "$CLUSTER" "$site" "$email" || return 1
+    cert=/etc/traefik/certificates/teleport/current/fullchain.pem
+    key=/etc/traefik/certificates/teleport/current/privkey.pem
+  fi
   if [[ $mode == 3 ]]; then
     certbot_issue "$CLUSTER" "$email" || return 1
     cert="/etc/letsencrypt/live/$CLUSTER/fullchain.pem"
@@ -669,15 +990,15 @@ main_install(){
   if [[ $mode == 1 ]]; then args+=(--acme --acme-email="$email"); else args+=(--cert-file="$cert" --key-file="$key"); fi
   teleport "${args[@]}" >"$TMP/cluster.yaml" || return 1
   # Use PyYAML from the distribution to edit structured configuration.
-  python3 -I - "$TMP/cluster.yaml" "$node" "$CLUSTER" "$CLUSTER_PORT" <<'PY' || return 1
+  python3 -I - "$TMP/cluster.yaml" "$node" "$CLUSTER" "$CLUSTER_PORT" "$listen_host" "$listen_port" <<'PY' || return 1
 import sys,yaml
-p,node,host,port=sys.argv[1:]
+p,node,host,port,listen_host,listen_port=sys.argv[1:]
 with open(p) as f: c=yaml.safe_load(f)
 c.setdefault('teleport',{})['nodename']=node
 c.setdefault('auth_service',{})['listen_addr']='127.0.0.1:3025'
 c['auth_service']['proxy_listener_mode']='multiplex'
 c.setdefault('ssh_service',{})['listen_addr']='127.0.0.1:3022'
-c.setdefault('proxy_service',{})['web_listen_addr']='0.0.0.0:'+port
+c.setdefault('proxy_service',{})['web_listen_addr']=listen_host+':'+listen_port
 c['proxy_service']['public_addr']=host+':'+port
 with open(p,'w') as f: yaml.safe_dump(c,f,sort_keys=False)
 PY
@@ -704,7 +1025,7 @@ agent_install(){
   ask_domain 'Main cluster FQDN:'; local proxy=$ANSWER node proxy_port
   ask_proxy_port 443; proxy_port=$ANSWER
   ask_node_name "$(hostname -s)"; node=$ANSWER
-  curl -4fsS --max-time 15 "https://$proxy:$proxy_port/webapi/ping" >"$TMP/ping.json" || { fail 'Trusted HTTPS to cluster unavailable.'; return 1; }
+  curl -fsS --max-time 15 "https://$proxy:$proxy_port/webapi/ping" >"$TMP/ping.json" || { fail 'Trusted HTTPS to cluster unavailable.'; return 1; }
   local cluster_version repo_version
   cluster_version=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("server_version", ""))' <"$TMP/ping.json") || return 1
   repo_probe || return 1
@@ -1292,7 +1613,7 @@ main(){
     ui_section 'Установка'
     ui_item 1 'Основной кластер (Auth / Proxy / SSH)'
     ui_item 2 'SSH-агент (присоединить к кластеру)'
-    ui_hint 'В обоих сценариях выбирается TCP-порт Teleport.'
+    ui_hint 'Кластер: standalone или Traefik TCP/443; агент: порт кластера.'
     ui_section 'DNS'
     ui_item 3 'Настроить DNS'
     ui_item 4 'Восстановить прежний DNS'
@@ -1319,7 +1640,7 @@ main(){
       6) token_menu || say 'Could not create token.';;
       8) ssh_menu;;
       9) deployment_resume || say 'Resume unsuccessful; inspect the log.';;
-      7) repo_probe || :; teleport version || :; systemctl status teleport --no-pager || :; journalctl -u teleport -n 15 --no-pager || :;;
+      7) repo_probe || :; teleport version || :; systemctl status teleport --no-pager || :; journalctl -u teleport -n 15 --no-pager || :; if [[ -f /var/lib/tp-gateway/managed ]]; then systemctl status traefik tp-gateway-cert-sync.timer --no-pager || :; fi;;
     esac
   done
 }

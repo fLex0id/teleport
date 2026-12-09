@@ -31,7 +31,7 @@ ok 'menu supports no-color/non-interactive terminal'
 # The installer version must survive reading OS metadata.
 if [[ -d /run/systemd/system && -r /etc/os-release ]]; then
   detect
-  [[ $VERSION == 2.2.6 ]]
+  [[ $VERSION == 2.3.0 ]]
   ok 'installer version survives os-release detection'
 fi
 run 'Success status' true; ok 'run preserves successful status'
