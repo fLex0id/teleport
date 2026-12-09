@@ -1204,7 +1204,8 @@ ssh_lockdown(){
 # Established sshd sessions may outlive a stopped listener; preserve and report them.
 ssh_active_sessions(){
   local count
-  count=$(ss -Htnp state established 2>/dev/null | awk '/"sshd"/ { n++ } END { print n+0 }') || {
+  # Newer OpenSSH may expose sshd-session instead of sshd as the process name.
+  count=$(ss -Htnp state established 2>/dev/null | awk '/"sshd(-session)?"/ { n++ } END { print n+0 }') || {
     ssh_note '[WARN] Could not inspect established OpenSSH sessions.'
     return 0
   }
