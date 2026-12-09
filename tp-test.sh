@@ -521,22 +521,82 @@ existing_guard(){
   if [[ -f $STATE/deployment.pending && ! -f $STATE/role ]]; then say 'Interrupted installation found; retry with the same role; endpoint may be corrected before configuration exists.'; return 0; fi
   if command -v teleport >/dev/null || systemctl cat teleport.service >/dev/null 2>&1; then fail 'Existing Teleport installation; use normal package updates or manual recovery.'; return 1; fi
 }
-open_https(){
+open_proxy_port(){
+  local port=${1:-443}
+  port_ok "$port" || return 1
   if systemctl is-active --quiet firewalld; then
     local iface zone
     iface=$(ip -4 route show default | awk 'NR==1{for(i=1;i<NF;i++)if($i=="dev"){print $(i+1);exit}}')
     zone=$(firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null || firewall-cmd --get-default-zone)
-    run 'Allow HTTPS in active firewall zone' firewall-cmd --zone="$zone" --add-service=https &&
-    run 'Persist HTTPS firewall rule' firewall-cmd --permanent --zone="$zone" --add-service=https
+    if [[ $port == 443 ]]; then
+      run 'Allow HTTPS in active firewalld zone' firewall-cmd --zone="$zone" --add-service=https &&
+      run 'Persist HTTPS service' firewall-cmd --permanent --zone="$zone" --add-service=https
+    else
+      run "Allow Teleport TCP/$port in firewalld" firewall-cmd --zone="$zone" --add-port="$port/tcp" &&
+      run "Persist Teleport TCP/$port" firewall-cmd --permanent --zone="$zone" --add-port="$port/tcp"
+    fi
   elif command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
-    run 'Allow HTTPS in UFW' ufw allow 443/tcp
-  else say 'Ensure TCP 443 is allowed by host/provider firewall.'; fi
+    run "Allow Teleport TCP/$port in UFW" ufw allow "$port/tcp"
+  else say "Ensure TCP/$port is allowed by host/provider firewall."; fi
+}
+# For custom proxy ports use ACME HTTP-01 on TCP/80; built-in Teleport ACME needs 443.
+certbot_issue(){
+  local host=$1 email=$2 unit certbot_bin hook
+  if [[ $PM == apt ]]; then
+    run 'Install certbot' env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y certbot || return 1
+  else
+    run 'Ensure EPEL is available for certbot' dnf -y install epel-release || return 1
+    run 'Install certbot' dnf -y install certbot || return 1
+  fi
+  certbot_bin=$(command -v certbot) || return 1
+  run 'Issue/renew TLS certificate through HTTP-01 on TCP/80' \
+    "$certbot_bin" certonly --standalone --non-interactive --agree-tos --email "$email" \
+      --preferred-challenges http --http-01-port 80 --keep-until-expiring -d "$host" || return 1
+  [[ -r /etc/letsencrypt/live/$host/fullchain.pem && -r /etc/letsencrypt/live/$host/privkey.pem ]] ||
+    { fail 'Certbot certificate files missing.'; return 1; }
+  mkdir -p /etc/letsencrypt/renewal-hooks/deploy || return 1
+  hook="/etc/letsencrypt/renewal-hooks/deploy/90-teleport-$host.sh"
+  cat >"$hook" <<'HOOK'
+#!/usr/bin/env bash
+# Restart only after renewal of this Teleport certificate; unrelated renewals are ignored.
+case " ${RENEWED_DOMAINS:-} " in
+  *" __CLUSTER_DOMAIN__ "*) systemctl try-restart teleport;;
+esac
+HOOK
+  sed -i "s/__CLUSTER_DOMAIN__/$host/g" "$hook" || return 1
+  chmod 750 "$hook" || return 1
+  if [[ $(systemctl show certbot.timer -p LoadState --value 2>/dev/null) == loaded ]]; then
+    unit=certbot.timer
+  elif [[ $(systemctl show certbot-renew.timer -p LoadState --value 2>/dev/null) == loaded ]]; then
+    unit=certbot-renew.timer
+  else
+    cat >/etc/systemd/system/teleport-certbot-renew.service <<'SERVICE'
+[Unit]
+Description=Renew Let's Encrypt certificates used by Teleport
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/certbot renew --quiet
+SERVICE
+    cat >/etc/systemd/system/teleport-certbot-renew.timer <<'TIMER'
+[Unit]
+Description=Schedule certificate renewal for Teleport
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+[Install]
+WantedBy=timers.target
+TIMER
+    systemctl daemon-reload || return 1
+    unit=teleport-certbot-renew.timer
+  fi
+  run "Enable certificate renewal ($unit)" systemctl enable --now "$unit" || return 1
 }
 wait_cluster(){
   local n
   for n in {1..45}; do
     if systemctl is-active --quiet teleport && tctl status >/dev/null 2>&1 &&
-      curl -4fsS --max-time 5 --resolve "$CLUSTER:443:127.0.0.1" "https://$CLUSTER/webapi/ping" >/dev/null 2>&1; then return 0; fi
+      curl -4fsS --max-time 5 --resolve "$CLUSTER:$CLUSTER_PORT:127.0.0.1" "https://$CLUSTER:$CLUSTER_PORT/webapi/ping" >/dev/null 2>&1; then return 0; fi
     sleep 2
   done
   fail 'Cluster not healthy or trusted HTTPS not ready. Check journalctl -u teleport.'
