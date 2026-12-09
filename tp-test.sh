@@ -1239,12 +1239,14 @@ ssh_status(){
 }
 ssh_menu(){
   while :; do
-    say 'OpenSSH management (Teleport remains enabled)'
-    say '1 Disable OpenSSH / close SSH ports (resume / reconcile)'
-    say '2 Restore original OpenSSH settings'
-    say '3 Status / verify OpenSSH and firewall'
-    say '0 Back'
-    choice 'Select [0]:' 0 3
+    ui_header
+    ui_section 'OpenSSH · управление доступом'
+    ui_item 1 'Отключить OpenSSH и закрыть порты'
+    ui_item 2 'Восстановить OpenSSH из резервной копии'
+    ui_item 3 'Проверить зоны firewall, сервисы и соединения'
+    ui_item 0 'Назад'
+    ui_hint 'Teleport не отключается. Сохраняйте доступ к VNC.'
+    choice "$(ui_prompt 'Выбор [0]:')" 0 3
     case "$ANSWER" in
       0) return 0;;
       1) ssh_lockdown || say 'OpenSSH lockdown incomplete. Backup retained; repeat 1 or choose 2 from VNC.'
@@ -1268,12 +1270,25 @@ main(){
   TMP=$(mktemp -d); DNS_PENDING=0; SSH_PENDING=0
   trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
   detect || exit 1
+  ui_init
   while :; do
-    say ''; say "Teleport deploy $VERSION"
-    say "Last repository DNS check: $REPO_DNS_MODE"
-    say '1 Install main cluster'; say '2 Install SSH agent'; say '3 Configure DNS'; say '4 Restore original DNS'
-    say '5 Create administrator (main cluster)'; say '6 Generate agent token (main cluster)'; say '7 Status / repository DNS check'; say '8 OpenSSH management'; say '9 Resume / recover interrupted deployment'; say '0 Exit'
-    choice 'Select [0]:' 0 9
+    ui_header
+    ui_section 'Установка'
+    ui_item 1 'Основной кластер (Auth / Proxy / SSH)'
+    ui_item 2 'SSH-агент (присоединить к кластеру)'
+    ui_hint 'В обоих сценариях выбирается TCP-порт Teleport.'
+    ui_section 'DNS'
+    ui_item 3 'Настроить DNS'
+    ui_item 4 'Восстановить прежний DNS'
+    ui_section 'Управление'
+    ui_item 5 'Создать администратора'
+    ui_item 6 'Сгенерировать токен агента'
+    ui_item 7 'Состояние и проверка репозитория'
+    ui_item 8 'OpenSSH: отключение и восстановление'
+    ui_item 9 'Продолжить прерванную установку'
+    ui_item 0 'Выход'
+    ui_hint "Доступ к репозиторию: $REPO_DNS_MODE"
+    choice "$(ui_prompt 'Выбор [0]:')" 0 9
     case "$ANSWER" in
       0) return 0;;
       3) dns_change || say "DNS change unsuccessful."; if ((DNS_PENDING)); then dns_restore || :; DNS_PENDING=0; fi;;
