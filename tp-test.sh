@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-VERSION=2.2.5
+VERSION=2.2.6
 BASE=https://flex0id.github.io/teleport
 REPO_HOST=flex0id.github.io
 REPO_IPS=(185.199.108.153 185.199.109.153 185.199.110.153 185.199.111.153)
@@ -21,10 +21,40 @@ DNSCONF=/etc/teleport-doh.toml
 DNSBACK=$STATE/dns-original
 NMCONF=/etc/NetworkManager/conf.d/95-teleport-deploy-dns.conf
 say(){ printf '%s\n' "$*"; }
+ui_init(){
+  UI_RESET= UI_BOLD= UI_CYAN= UI_BLUE= UI_GREEN= UI_YELLOW= UI_MAGENTA=
+  if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} ]]; then
+    UI_RESET=$'\033[0m'; UI_BOLD=$'\033[1m'; UI_CYAN=$'\033[36m'
+    UI_BLUE=$'\033[34m'; UI_GREEN=$'\033[32m'; UI_YELLOW=$'\033[33m'
+    UI_MAGENTA=$'\033[35m'
+  fi
+}
+ui_header(){
+  printf '\n%s╭──────────────────────────────────────────────────────────╮%s\n' "$UI_CYAN" "$UI_RESET"
+  printf '%s│%s  %s◆ TELEPORT %s%s  %sMain / Agent / Security%s\n' "$UI_CYAN" "$UI_RESET" "$UI_BOLD$UI_MAGENTA" "$VERSION" "$UI_RESET" "$UI_BLUE" "$UI_RESET"
+  printf '%s╰──────────────────────────────────────────────────────────╯%s\n' "$UI_CYAN" "$UI_RESET"
+}
+ui_section(){ printf '\n%s%s  %s%s\n' "$UI_BOLD" "$UI_BLUE" "$1" "$UI_RESET"; }
+ui_item(){ printf ' %s%2s%s  %s%s%s\n' "$UI_GREEN" "$1" "$UI_RESET" "$UI_BOLD" "$2" "$UI_RESET"; }
+ui_hint(){ printf '     %s%s%s\n' "$UI_YELLOW" "$1" "$UI_RESET"; }
+ui_prompt(){ printf '%s%s%s' "$UI_CYAN" "$1" "$UI_RESET"; }
 fail(){ say "[ERROR] $*" >&2; return 1; }
 ask(){ local v; IFS= read -r -p "$1 " v </dev/tty || exit 130; ANSWER=$v; }
 yesno(){ while :; do ask "$1 [y/N]"; case "$ANSWER" in y|Y|yes|YES) return 0;; ''|n|N|no|NO) return 1;; *) say 'Enter y or n.';; esac; done; }
 choice(){ while :; do ask "$1"; case "$ANSWER" in '') ANSWER=$2;; esac; if [[ $ANSWER =~ ^[0-9]$ ]] && (( ANSWER <= $3 )); then return; fi; say 'Invalid choice. Try again.'; done; }
+port_ok(){ [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 )); }
+ask_proxy_port(){
+  local default=${1:-443}
+  while :; do
+    ask "Teleport Proxy TCP port [$default]:"
+    ANSWER=${ANSWER:-$default}
+    if port_ok "$ANSWER" && (( 10#$ANSWER >= 1024 )) &&
+       [[ ! " 3022 3023 3024 3025 3080 " == *" $ANSWER "* ]]; then
+      return 0
+    fi
+    say 'Use a free TCP port 1024..65535; 3022-3025 and 3080 are reserved for Teleport internals.'
+  done
+}
 domain_ok(){ ! ip_ok "$1" && [[ $1 =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ && $(printf %s "$1" | wc -c) -le 253 ]]; }
 ip_ok(){ local a b c d x; [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1; IFS=. read -r a b c d <<<"$1"; for x in "$a" "$b" "$c" "$d"; do (( 10#$x <= 255 )) || return 1; done; }
 ask_domain(){ while :; do ask "$1"; if domain_ok "$ANSWER"; then return; fi; say 'Enter a valid FQDN, without https:// or port.'; done; }
