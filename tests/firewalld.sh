@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
-source ./tp-test.sh
+source ./tp.sh
 scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT
 LOG=$scratch/log; mkdir "$scratch/backup"; : >"$scratch/backup/firewall"
 # Simulate two zones in both scopes, multiple ports, partial failure and resume.
