@@ -126,7 +126,9 @@ systemctl(){
   printf '%s\n' "$*" >>"$scratch/systemctl"
   case "$1" in
     is-enabled) if [[ -f "$scratch/masked-$2" ]]; then echo masked; else echo enabled; fi;;
-    is-active) if [[ $2 == --quiet && $3 == firewalld ]]; then return 1; else echo active; fi;;
+    is-active) if [[ $2 == --quiet && $3 == firewalld ]]; then return 1; elif [[ -f "$scratch/stopped-$2" ]]; then echo inactive; else echo active; fi;;
+    stop) touch "$scratch/stopped-$2";;
+    start) rm -f "$scratch/stopped-$2";;
     mask) touch "$scratch/masked-$2";;
     unmask) rm -f "$scratch/masked-$2";;
     *) :;;
