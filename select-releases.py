@@ -9,9 +9,24 @@ def select(raw):
     releases = [r for batch in raw for r in (batch if isinstance(batch, list) else [batch])]
     valid = []
     for r in releases:
-        m = re.fullmatch(r"(?:teleport-v|v)?(\d+)\.(\d+)\.(\d+)", r.get("tag_name", ""))
-        if m and not r.get("draft") and not r.get("prerelease") and r.get("published_at"):
-            valid.append((tuple(map(int, m.groups())), r))
+        if r.get("draft") or r.get("prerelease") or not r.get("published_at"):
+            continue
+        tag = r.get("tag_name", "")
+        m = re.fullmatch(r"(?:teleport-v|v)?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag)
+        # Ignore unrelated releases, but never silently skip a mistagged Linux package.
+        linux = [a["name"] for a in r["assets"]
+                 if re.fullmatch(r"teleport(?:-connect)?[-_].+(?:\.x86_64\.rpm|_amd64\.deb)", a["name"])]
+        if not m:
+            if linux:
+                raise ValueError(f"Invalid release tag {tag!r} for Linux packages: {', '.join(linux)}; use X.Y.Z without leading zeros")
+            continue
+        version = ".".join(m.groups())
+        expected = {f"{p}-{version}{'-1' if p == 'teleport' else ''}.x86_64.rpm"
+                    for p in ("teleport", "teleport-connect")}
+        expected.update(f"{p}_{version}_amd64.deb" for p in ("teleport", "teleport-connect"))
+        if any(n not in expected for n in linux):
+            raise ValueError(f"Release {tag!r}: Linux package filenames do not match tag version {version}: {', '.join(linux)}")
+        valid.append((tuple(map(int, m.groups())), r))
     valid.sort(key=lambda item: item[0], reverse=True)
     selected = []
     for package in ("teleport", "teleport-connect"):
