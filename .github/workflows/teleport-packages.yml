@@ -2,7 +2,9 @@ name: Publish approved Teleport package repositories
 
 on:
   release:
-    types: [published]
+    types: [published, edited, released, unpublished, deleted]
+  schedule:
+    - cron: '23 * * * *'
   workflow_dispatch:
   push:
     branches: [main]
@@ -19,21 +21,56 @@ permissions:
   contents: read
 
 concurrency:
-  group: teleport-repository-pages
+  group: teleport-repository-pages-${{ github.event_name == 'release' && 'relay' || github.event_name == 'schedule' && 'reconcile' || 'publish' }}
   cancel-in-progress: false
 
 jobs:
+  release-relay:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch trusted publisher on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run teleport-packages.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+  reconcile:
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Compare release selection with public repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          python3 -I select-releases.py "$RUNNER_TEMP/releases.json" "$RUNNER_TEMP/selected.tsv"
+          if curl -4fsSL --proto '=https' --connect-timeout 10 --max-time 30 -H 'Cache-Control: no-cache' "https://flex0id.github.io/teleport/selected-packages.tsv" -o "$RUNNER_TEMP/public.tsv" &&
+             cmp -s "$RUNNER_TEMP/selected.tsv" "$RUNNER_TEMP/public.tsv"; then
+            echo "Published package selection is current"
+          else
+            gh workflow run teleport-packages.yml --repo "$GITHUB_REPOSITORY" --ref main
+          fi
+
   build:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     outputs:
-      tp_sha256: ${{ steps.tp_checksum.outputs.sha256 }}
+      manifest_sha256: ${{ steps.publication_checksum.outputs.sha256 }}
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # Release tags may point to old code; always use current publisher.
-          ref: ${{ github.event.repository.default_branch }}
+          # Build exactly the trusted main commit that triggered this run.
+          ref: ${{ github.sha }}
       - name: Validate deployment before publication
         run: |
           bash -n tp.sh
@@ -59,9 +96,9 @@ jobs:
           TELEPORT_REPO_GPG_PRIVATE_KEY: ${{ secrets.TELEPORT_REPO_GPG_PRIVATE_KEY }}
           TELEPORT_REPO_GPG_PASSPHRASE: ${{ secrets.TELEPORT_REPO_GPG_PASSPHRASE }}
         run: bash build-repo.sh "$RUNNER_TEMP/teleport-site"
-      - name: Record published installer checksum
-        id: tp_checksum
-        run: printf 'sha256=%s\n' "$(sha256sum "$RUNNER_TEMP/teleport-site/tp.sh" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      - name: Record publication manifest checksum
+        id: publication_checksum
+        run: printf 'sha256=%s\n' "$(sha256sum "$RUNNER_TEMP/teleport-site/publication.sha256" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
         with:
           path: ${{ runner.temp }}/teleport-site
@@ -85,21 +122,41 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Verify exact public tp.sh URL against built artifact
+      - name: Verify published installer, versions, signed indexes and package URLs
         env:
-          EXPECTED_SHA256: ${{ needs.build.outputs.tp_sha256 }}
+          EXPECTED_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
         run: |
           set -Eeuo pipefail
           [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          url=https://flex0id.github.io/teleport/tp.sh
+          base=https://flex0id.github.io/teleport
+          cd "$RUNNER_TEMP"
+          mkdir -p public-check
+          cd public-check
+          fetch() {
+            curl -4fsSL --proto '=https' --connect-timeout 10 --max-time 30 -H 'Cache-Control: no-cache' "$base/$1" -o "$1"
+          }
+          verify() {
+            fetch publication.sha256 || return 1
+            printf '%s  %s\n' "$EXPECTED_SHA256" publication.sha256 | sha256sum -c - || return 1
+            while read -r hash path; do
+              [[ "$hash" =~ ^[0-9a-f]{64}$ && "$path" =~ ^[A-Za-z0-9_./-]+$ && "$path" != /* && "$path" != *..* ]] || return 1
+              mkdir -p "$(dirname "$path")" || return 1
+              fetch "$path" || return 1
+            done < publication.sha256
+            sha256sum -c publication.sha256 || return 1
+            while IFS=$'\t' read -r package tag version rpm deb rpm_sha deb_sha; do
+              curl -4fsSLI --proto '=https' --connect-timeout 10 --max-time 30 "$base/rpm/x86_64/$rpm" >/dev/null || return 1
+              curl -4fsSLI --proto '=https' --connect-timeout 10 --max-time 30 "$base/apt/pool/main/$deb" >/dev/null || return 1
+            done < selected-packages.tsv
+          }
           for attempt in {1..18}; do
-            if curl -4fsSL --proto '=https' --connect-timeout 10 --max-time 30 -H 'Cache-Control: no-cache' "$url" -o "$RUNNER_TEMP/public-tp.sh" &&
-              printf '%s  %s\n' "$EXPECTED_SHA256" "$RUNNER_TEMP/public-tp.sh" | sha256sum -c -; then
-              grep -E '^VERSION=' "$RUNNER_TEMP/public-tp.sh"
-              echo "Public installer verified: $url"
+            if verify; then
+              echo "Public repository verified:"
+              cat current-release.txt current-connect-release.txt
+              grep -E '^VERSION=' tp.sh
               exit 0
             fi
             sleep 10
           done
-          echo "::error::Published tp.sh does not match the artifact at the stable URL"
+          echo "::error::Public package repository does not match the signed build or package URLs are unavailable"
           exit 1

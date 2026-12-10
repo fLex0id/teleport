@@ -43,6 +43,21 @@ class TestSelection(unittest.TestCase):
         r=release("19.0.2")
         r["assets"].append(r["assets"][0])
         with self.assertRaises(ValueError): self.versions(r)
+    def test_mistagged_linux_release(self):
+        r=release("19.0.3")
+        r["tag_name"]="19.02.3"
+        with self.assertRaisesRegex(ValueError, "Invalid release tag"):
+            self.versions(release("19.0.2"),r)
+    def test_valid_tag_wrong_package_version(self):
+        r=release("19.0.3")
+        r["tag_name"]="19.2.3"
+        with self.assertRaisesRegex(ValueError, "do not match tag"):
+            self.versions(release("19.0.2"),r)
+    def test_unrelated_release(self):
+        r=release("tp-v2.3.0",server=False)
+        self.assertEqual(self.versions(release("19.0.3"),r), {"teleport":"19.0.3"})
+    def test_corrected_tag(self):
+        self.assertEqual(self.versions(release("19.0.2"),release("19.0.3")), {"teleport":"19.0.3"})
     def test_prefixed_paginated(self):
         r=release("19.0.2")
         r["tag_name"]="teleport-v19.0.2"

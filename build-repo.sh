@@ -111,6 +111,16 @@ bash -n "$(dirname "${BASH_SOURCE[0]}")/tp.sh"
 install -m 0644 "$(dirname "${BASH_SOURCE[0]}")/tp.sh" "$out/tp.sh"
 bash -n "$(dirname "${BASH_SOURCE[0]}")/install-repo.sh"
 install -m 0644 "$(dirname "${BASH_SOURCE[0]}")/install-repo.sh" "$out/install-repo.sh"
+install -m 0644 "$work/selected.tsv" "$out/selected-packages.tsv"
+# Verify the exact published metadata and release selection, not just the installer.
+(
+    cd "$out"
+    {
+        printf '%s\n' tp.sh install-repo.sh current-release.txt current-connect-release.txt \
+            selected-packages.tsv signing-fingerprint.txt teleport-repo.asc
+        find rpm/x86_64/repodata apt/dists/stable -type f -print
+    } | LC_ALL=C sort | xargs -r sha256sum > publication.sha256
+)
 touch "$out/.nojekyll"
 cat > "$out/index.html" <<HTML
 <!doctype html><html lang="ru"><meta charset="utf-8"><title>Teleport packages</title>
