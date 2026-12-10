@@ -2,7 +2,7 @@ name: Publish approved Teleport package repositories
 
 on:
   release:
-    types: [published, edited, released, unpublished, deleted]
+    types: [published, edited, unpublished, deleted]
   schedule:
     - cron: '23 * * * *'
   workflow_dispatch:
@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: teleport-repository-pages-${{ github.event_name == 'release' && 'relay' || github.event_name == 'schedule' && 'reconcile' || 'publish' }}
+  group: ${{ github.event_name == 'release' && 'teleport-release-relay' || github.event_name == 'schedule' && 'teleport-release-reconcile' || 'teleport-repository-pages' }}
   cancel-in-progress: false
 
 jobs:
