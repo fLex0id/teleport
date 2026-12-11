@@ -36,20 +36,28 @@ class ExportTest(unittest.TestCase):
             path = Path(temp)
             (path / "dynamic").mkdir()
             (path / "consumers.d").mkdir()
-            subprocess.run(["python3", "-c", generator, "tp.example.com", "example.com", "a@example.com", temp], check=True)
+            (path / "dynamic" / "website.yml").write_text("{}")
+            subprocess.run(["python3", "-c", generator, "tp.example.com", "a@example.com", temp], check=True)
             static = json.loads((path / "traefik.yml").read_text())
             self.assertEqual(static["entryPoints"], {"websecure": {"address": ":443"}})
             self.assertEqual(static["certificatesResolvers"]["public"]["acme"]["tlsChallenge"], {})
             config = json.loads((path / "dynamic" / "teleport.yml").read_text())
-            self.assertEqual(config["tcp"]["routers"]["tp"]["tls"], {"passthrough": True})
-            self.assertEqual(config["tcp"]["services"]["tp"]["loadBalancer"]["servers"][0]["address"], "127.0.0.1:10443")
+            self.assertNotIn("tcp", config)
             self.assertNotIn("http3", static["entryPoints"]["websecure"])
-            self.assertTrue((path / "dynamic" / "website.yml").is_file())
-            subprocess.run(["python3", "-c", generator, "tp.example.com", "-", "a@example.com", temp], check=True)
             self.assertFalse((path / "dynamic" / "website.yml").exists())
-            config = json.loads((path / "dynamic" / "teleport.yml").read_text())
-            self.assertEqual(config["http"]["routers"]["tp-certificate"]["tls"]["certResolver"], "public")
-            self.assertEqual(config["tcp"]["routers"]["tp"]["tls"], {"passthrough": True})
+            http = config["http"]
+            rule = http["routers"]["tp-web"]["rule"]
+            import re
+            paths = re.compile(rule.split("PathRegexp(`", 1)[1].split("`)", 1)[0])
+            for path_value in ("/web", "/web/", "/web/app/main.js", "/webapi/ping",
+                               "/webapi/connectionupgrade", "/v1/webapi/ping", "/v2/webapi/users",
+                               "/scripts/token/install-node.sh", "/.well-known/jwks.json"):
+                self.assertIsNotNone(paths.search(path_value), path_value)
+            for path_value in ("/", "/index.html", "/assets/site.css", "/teleport", "/web-other", "/website"):
+                self.assertIsNone(paths.search(path_value), path_value)
+            self.assertEqual(http["services"]["tp"]["loadBalancer"]["servers"][0]["url"], "https://127.0.0.1:10443")
+            self.assertEqual(http["serversTransports"]["tp-verified"], {"serverName": "tp.example.com"})
+            self.assertEqual(http["routers"]["tp-web"]["tls"]["certResolver"], "public")
             self.assertEqual(json.loads((path / "consumers.d" / "teleport.json").read_text())["domain"], "tp.example.com")
         main_install = source.split("\nmain_install(){", 1)[1].split("\nagent_install(){", 1)[0]
         self.assertLess(main_install.index('gateway_prepare "$CLUSTER"'), main_install.index("install_package || return 1"))

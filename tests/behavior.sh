@@ -48,7 +48,7 @@ ok 'tar and gzip installed on APT and DNF'
 # The installer version must survive reading OS metadata.
 if [[ -d /run/systemd/system && -r /etc/os-release ]]; then
   detect
-  [[ $VERSION == 2.3.2 ]]
+  [[ $VERSION == 2.3.3 ]]
   ok 'installer version survives os-release detection'
 fi
 run 'Success status' true; ok 'run preserves successful status'

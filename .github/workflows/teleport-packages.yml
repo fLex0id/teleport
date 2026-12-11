@@ -81,6 +81,8 @@ jobs:
           bash tests/behavior.sh
           bash tests/firewalld.sh
           python3 -I tests/release-selection-test.py
+      - name: Validate actual Teleport HTTPS and WebSocket routing
+        run: sudo bash tests/gateway-routing.sh
       - name: Validate real UFW before publication
         run: |
           sudo apt-get update -qq
