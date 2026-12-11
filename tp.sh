@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: MIT
 set -Eeuo pipefail
 umask 077
+TP_ORIGINAL_LOCALE=${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}
 export LC_ALL=C
-VERSION=2.3.0
+VERSION=2.3.1
 BASE=https://flex0id.github.io/teleport
 REPO_HOST=flex0id.github.io
 REPO_IPS=(185.199.108.153 185.199.109.153 185.199.110.153 185.199.111.153)
@@ -23,13 +24,34 @@ NMCONF=/etc/NetworkManager/conf.d/95-teleport-deploy-dns.conf
 say(){ printf '%s\n' "$*"; }
 ui_init(){
   UI_RESET= UI_BOLD= UI_CYAN= UI_BLUE= UI_GREEN= UI_YELLOW= UI_MAGENTA=
+  UI_ASCII=1
+  case ${TP_UI:-auto} in
+    utf8) UI_ASCII=0 ;;
+    ascii) ;;
+    auto)
+      local terminal locale_name
+      terminal=$(tty 2>/dev/null || :)
+      locale_name=${TP_ORIGINAL_LOCALE,,}
+      case "${TERM:-dumb}:$terminal" in
+        linux:*|dumb:*|vt100:*|vt102:*|vt220:*|*:/dev/tty[0-9]*|*:/dev/ttyS*|*:/dev/hvc*|*:/dev/console) ;;
+        *) if [[ -t 1 && ( $locale_name == *utf-8* || $locale_name == *utf8* ) ]]; then UI_ASCII=0; fi ;;
+      esac ;;
+    *) say '[WARN] Unknown TP_UI; using ASCII.' ;;
+  esac
   if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} ]]; then
     UI_RESET=$'\033[0m'; UI_BOLD=$'\033[1m'; UI_CYAN=$'\033[36m'
     UI_BLUE=$'\033[34m'; UI_GREEN=$'\033[32m'; UI_YELLOW=$'\033[33m'
     UI_MAGENTA=$'\033[35m'
   fi
 }
+ui_text(){ if [[ ${UI_ASCII:-1} == 1 ]]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
 ui_header(){
+  if [[ ${UI_ASCII:-1} == 1 ]]; then
+    printf '\n%s+----------------------------------------------------------+%s\n' "$UI_CYAN" "$UI_RESET"
+    printf '%s|%s  %sTELEPORT %s%s  %sMain / Agent / Security%s\n' "$UI_CYAN" "$UI_RESET" "$UI_BOLD$UI_MAGENTA" "$VERSION" "$UI_RESET" "$UI_BLUE" "$UI_RESET"
+    printf '%s+----------------------------------------------------------+%s\n' "$UI_CYAN" "$UI_RESET"
+    return
+  fi
   printf '\n%s╭──────────────────────────────────────────────────────────╮%s\n' "$UI_CYAN" "$UI_RESET"
   printf '%s│%s  %s◆ TELEPORT %s%s  %sMain / Agent / Security%s\n' "$UI_CYAN" "$UI_RESET" "$UI_BOLD$UI_MAGENTA" "$VERSION" "$UI_RESET" "$UI_BLUE" "$UI_RESET"
   printf '%s╰──────────────────────────────────────────────────────────╯%s\n' "$UI_CYAN" "$UI_RESET"
@@ -1708,13 +1730,13 @@ ssh_status(){
 ssh_menu(){
   while :; do
     ui_header
-    ui_section 'OpenSSH · управление доступом'
-    ui_item 1 'Отключить OpenSSH и закрыть порты'
-    ui_item 2 'Восстановить OpenSSH из резервной копии'
-    ui_item 3 'Проверить зоны firewall, сервисы и соединения'
-    ui_item 0 'Назад'
-    ui_hint 'Teleport не отключается. Сохраняйте доступ к VNC.'
-    choice "$(ui_prompt 'Выбор [0]:')" 0 3
+    ui_section "$(ui_text 'OpenSSH · управление доступом' 'OpenSSH - access management')"
+    ui_item 1 "$(ui_text 'Отключить OpenSSH и закрыть порты' 'Disable OpenSSH and close ports')"
+    ui_item 2 "$(ui_text 'Восстановить OpenSSH из резервной копии' 'Restore OpenSSH from backup')"
+    ui_item 3 "$(ui_text 'Проверить зоны firewall, сервисы и соединения' 'Check firewall zones, services and connections')"
+    ui_item 0 "$(ui_text 'Назад' 'Back')"
+    ui_hint "$(ui_text 'Teleport не отключается. Сохраняйте доступ к VNC.' 'Teleport remains active. Keep VNC access available.')"
+    choice "$(ui_prompt "$(ui_text 'Выбор [0]:' 'Choice [0]:')")" 0 3
     case "$ANSWER" in
       0) return 0;;
       1) ssh_lockdown || say 'OpenSSH lockdown incomplete. Backup retained; repeat 1 or choose 2 from VNC.'
@@ -1741,22 +1763,22 @@ main(){
   ui_init
   while :; do
     ui_header
-    ui_section 'Установка'
-    ui_item 1 'Основной кластер (Auth / Proxy / SSH)'
-    ui_item 2 'SSH-агент (присоединить к кластеру)'
-    ui_hint 'Кластер: standalone или Traefik TCP/443; агент: порт кластера.'
+    ui_section "$(ui_text 'Установка' 'Installation')"
+    ui_item 1 "$(ui_text 'Основной кластер (Auth / Proxy / SSH)' 'Main cluster (Auth / Proxy / SSH)')"
+    ui_item 2 "$(ui_text 'SSH-агент (присоединить к кластеру)' 'SSH agent (join a cluster)')"
+    ui_hint "$(ui_text 'Кластер: standalone или Traefik TCP/443; агент: порт кластера.' 'Cluster: standalone or Traefik TCP/443; agent: cluster port.')"
     ui_section 'DNS'
-    ui_item 3 'Настроить DNS'
-    ui_item 4 'Восстановить прежний DNS'
-    ui_section 'Управление'
-    ui_item 5 'Создать администратора'
-    ui_item 6 'Сгенерировать токен агента'
-    ui_item 7 'Состояние и проверка репозитория'
-    ui_item 8 'OpenSSH: отключение и восстановление'
-    ui_item 9 'Продолжить прерванную установку'
-    ui_item 0 'Выход'
-    ui_hint "Доступ к репозиторию: $REPO_DNS_MODE"
-    choice "$(ui_prompt 'Выбор [0]:')" 0 9
+    ui_item 3 "$(ui_text 'Настроить DNS' 'Configure DNS')"
+    ui_item 4 "$(ui_text 'Восстановить прежний DNS' 'Restore previous DNS')"
+    ui_section "$(ui_text 'Управление' 'Management')"
+    ui_item 5 "$(ui_text 'Создать администратора' 'Create administrator')"
+    ui_item 6 "$(ui_text 'Сгенерировать токен агента' 'Generate agent token')"
+    ui_item 7 "$(ui_text 'Состояние и проверка репозитория' 'Status and repository check')"
+    ui_item 8 "$(ui_text 'OpenSSH: отключение и восстановление' 'OpenSSH: disable and restore')"
+    ui_item 9 "$(ui_text 'Продолжить прерванную установку' 'Resume interrupted installation')"
+    ui_item 0 "$(ui_text 'Выход' 'Exit')"
+    ui_hint "$(ui_text 'Доступ к репозиторию:' 'Repository access:') $REPO_DNS_MODE"
+    choice "$(ui_prompt "$(ui_text 'Выбор [0]:' 'Choice [0]:')")" 0 9
     case "$ANSWER" in
       0) return 0;;
       3) dns_change || say "DNS change unsuccessful."; if ((DNS_PENDING)); then dns_restore || :; DNS_PENDING=0; fi;;

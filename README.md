@@ -4,7 +4,7 @@
 
 Независимый репозиторий оригинальных пакетов Teleport Server и Teleport Connect для APT и DNF с интерактивным установщиком серверов и SSH-агентов, подписанными метаданными и автоматической публикацией пакетов.
 
-**Установщик: TP 2.3.0** · [Репозиторий пакетов](https://flex0id.github.io/teleport/) · [Teleport Server](https://flex0id.github.io/teleport/current-release.txt) · [Teleport Connect](https://flex0id.github.io/teleport/current-connect-release.txt) · [Релизы](https://github.com/fLex0id/teleport/releases)
+**Установщик: TP 2.3.1** · [Репозиторий пакетов](https://flex0id.github.io/teleport/) · [Teleport Server](https://flex0id.github.io/teleport/current-release.txt) · [Teleport Connect](https://flex0id.github.io/teleport/current-connect-release.txt) · [Релизы](https://github.com/fLex0id/teleport/releases)
 
 ## Требования
 
@@ -106,7 +106,7 @@ tp-gateway-cert register myservice service.example.com
 | 9 | Продолжение прерванной установки |
 | 0 | Выход |
 
-Повторно запустите `bash tp.sh` для управления. `NO_COLOR=1 bash tp.sh` отключает раскраску меню.
+Повторно запустите `bash tp.sh` для управления. `NO_COLOR=1 bash tp.sh` отключает раскраску меню. В Linux/VNC и последовательной консоли автоматически используется английское ASCII-меню без Unicode-рамок; в обычном UTF-8-терминале сохраняется русское меню. Принудительный режим: `TP_UI=ascii bash tp.sh` или `TP_UI=utf8 bash tp.sh`.
 
 ### Отключение прямого OpenSSH
 

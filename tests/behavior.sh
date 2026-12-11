@@ -28,10 +28,25 @@ UI_RESET= UI_BOLD= UI_CYAN= UI_BLUE= UI_GREEN= UI_YELLOW= UI_MAGENTA=
 ui_init
 [[ -z $UI_CYAN && -z $UI_RESET ]]
 ok 'menu supports no-color/non-interactive terminal'
+(
+  TERM=linux TP_ORIGINAL_LOCALE=C.UTF-8 TP_UI=auto
+  ui_init
+  [[ $UI_ASCII == 1 ]]
+  [[ $(ui_text 'Установка' 'Installation') == Installation ]]
+  [[ $(ui_header) == *TELEPORT* ]]
+  if ui_header | grep -q '[^[:print:][:space:]]'; then exit 1; fi
+  TP_UI=utf8
+  ui_init
+  [[ $UI_ASCII == 0 && $(ui_text 'Установка' 'Installation') == 'Установка' ]]
+  TP_UI=ascii
+  ui_init
+  [[ $UI_ASCII == 1 ]]
+)
+ok 'console ASCII and explicit UTF-8/ASCII menu modes'
 # The installer version must survive reading OS metadata.
 if [[ -d /run/systemd/system && -r /etc/os-release ]]; then
   detect
-  [[ $VERSION == 2.3.0 ]]
+  [[ $VERSION == 2.3.1 ]]
   ok 'installer version survives os-release detection'
 fi
 run 'Success status' true; ok 'run preserves successful status'
