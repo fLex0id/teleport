@@ -44,6 +44,16 @@ class ExportTest(unittest.TestCase):
             self.assertEqual(config["tcp"]["routers"]["tp"]["tls"], {"passthrough": True})
             self.assertEqual(config["tcp"]["services"]["tp"]["loadBalancer"]["servers"][0]["address"], "127.0.0.1:10443")
             self.assertNotIn("http3", static["entryPoints"]["websecure"])
+            self.assertTrue((path / "dynamic" / "website.yml").is_file())
+            subprocess.run(["python3", "-c", generator, "tp.example.com", "-", "a@example.com", temp], check=True)
+            self.assertFalse((path / "dynamic" / "website.yml").exists())
+            config = json.loads((path / "dynamic" / "teleport.yml").read_text())
+            self.assertEqual(config["http"]["routers"]["tp-certificate"]["tls"]["certResolver"], "public")
+            self.assertEqual(config["tcp"]["routers"]["tp"]["tls"], {"passthrough": True})
+            self.assertEqual(json.loads((path / "consumers.d" / "teleport.json").read_text())["domain"], "tp.example.com")
+        main_install = source.split("\nmain_install(){", 1)[1].split("\nagent_install(){", 1)[0]
+        self.assertLess(main_install.index('gateway_prepare "$CLUSTER"'), main_install.index("install_package || return 1"))
+        self.assertIn('args+=(--cert-file="$cert" --key-file="$key")', main_install)
 
     def test_export_and_retry(self):
         with tempfile.TemporaryDirectory() as temp:

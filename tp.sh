@@ -5,7 +5,7 @@ set -Eeuo pipefail
 umask 077
 TP_ORIGINAL_LOCALE=${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}
 export LC_ALL=C
-VERSION=2.3.1
+VERSION=2.3.2
 BASE=https://flex0id.github.io/teleport
 REPO_HOST=flex0id.github.io
 REPO_IPS=(185.199.108.153 185.199.109.153 185.199.110.153 185.199.111.153)
@@ -198,9 +198,9 @@ detect(){
 deps(){
   if [[ $PM == apt ]]; then
     run 'Refresh APT' apt-get -o DPkg::Lock::Timeout=120 update &&
-    run 'Install prerequisites' env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y ca-certificates curl gnupg python3 iproute2 openssl util-linux dnsutils
+    run 'Install prerequisites' env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y ca-certificates curl gnupg python3 python3-yaml iproute2 openssl util-linux dnsutils tar gzip
   else
-    local -a packages=(ca-certificates gnupg2 python3 iproute openssl util-linux bind-utils)
+    local -a packages=(ca-certificates gnupg2 python3 python3-pyyaml iproute openssl util-linux bind-utils tar gzip)
     command -v curl >/dev/null || packages+=(curl)
     run 'Install prerequisites' dnf -y install "${packages[@]}"
   fi
@@ -499,6 +499,7 @@ deployment_resume(){
   if [[ ! -f $CONF ]]; then
     [[ ! -L $CONF ]] || { fail 'Unexpected configuration symlink.'; return 1; }
     say 'Configuration was not installed. Retry the original deployment; the endpoint can be corrected.'
+    deps || return 1
     if [[ $role == cluster ]]; then main_install; else agent_install; fi
     return $?
   fi
@@ -663,17 +664,33 @@ gateway_prepare(){
   local host=$1 site=$2 email=$3 dir=/etc/traefik state=/var/lib/tp-gateway
   local version=3.8.1
   local digest=555c207423f39f74acc204f5e791b64e953959c6b9394c62a144361a259fdc40
-  domain_ok "$host" && domain_ok "$site" && [[ ${host,,} != "${site,,}" ]] || return 1
+  domain_ok "$host" || return 1
+  if [[ $site != - ]]; then domain_ok "$site" && [[ ${host,,} != "${site,,}" ]] || return 1; fi
+  command -v tar >/dev/null && command -v gzip >/dev/null || { fail 'Missing tar or gzip; install prerequisites first.'; return 1; }
   if [[ -e $dir && ! -f $state/managed ]]; then fail 'Unmanaged Traefik configuration exists; refusing overwrite.'; return 1; fi
   if [[ -f $state/managed ]]; then
-    [[ $(cat "$state/managed") == "$host $site $email" ]] || { fail 'Gateway was initialized with different names or email.'; return 1; }
+    local old_host old_site old_email extra pending_role pending_host
+    read -r old_host old_site old_email extra <"$state/managed" || return 1
+    [[ -z $extra && $old_host == "$host" && $old_email == "$email" ]] || { fail 'Gateway was initialized with different host or email; reuse the original values.'; return 1; }
+    if [[ $old_site != "$site" ]]; then
+      # An unfinished cluster may drop its previously selected optional website.
+      [[ $site == - && ! -e $CONF && ! -L $CONF && ! -e $STATE/role && -f $STATE/deployment.pending ]] || { fail 'Existing gateway website differs; refusing to alter a configured cluster.'; return 1; }
+      { IFS= read -r pending_role && IFS= read -r pending_host; } <"$STATE/deployment.pending" || return 1
+      [[ $pending_role == cluster && $pending_host == "$host" ]] || return 1
+      if [[ -f /etc/systemd/system/tp-gateway-site.service ]]; then
+        run 'Stop optional website' systemctl disable --now tp-gateway-site.service || return 1
+      fi
+      printf '%s %s %s\n' "$host" "$site" "$email" >"$state/managed" || return 1
+    fi
   else
-    [[ -z $(ss -Hlt '( sport = :443 or sport = :10443 or sport = :18080 )') ]] || { fail 'TCP/443, 10443 or 18080 is occupied.'; return 1; }
+    [[ -z $(ss -Hlt '( sport = :443 or sport = :10443 )') ]] || { fail 'TCP/443 or 10443 is occupied.'; return 1; }
+    if [[ $site != - && -n $(ss -Hlt '( sport = :18080 )') ]]; then fail 'Optional website port TCP/18080 is occupied.'; return 1; fi
     [[ ! -e /usr/local/bin/traefik && ! -e /etc/systemd/system/traefik.service ]] || { fail 'Existing Traefik installation; refusing overwrite.'; return 1; }
     install -d -m 0700 "$state" || return 1
     printf '%s %s %s\n' "$host" "$site" "$email" >"$state/managed" || return 1
   fi
-  install -d -m 0755 "$dir" "$dir/dynamic" "$dir/certificates" "$dir/site" /usr/local/lib/tp-gateway || return 1
+  install -d -m 0755 "$dir" "$dir/dynamic" "$dir/certificates" /usr/local/lib/tp-gateway || return 1
+  if [[ $site != - ]]; then install -d -m 0755 "$dir/site" || return 1; fi
   install -d -m 0700 "$dir/consumers.d" "$dir/hooks.d" || return 1
   curl -fsSL --proto '=https' --retry 3 --connect-timeout 15 --max-time 180 "https://github.com/traefik/traefik/releases/download/v$version/traefik_v${version}_linux_amd64.tar.gz" -o "$TMP/traefik.tar.gz" || return 1
   printf '%s  %s\n' "$digest" "$TMP/traefik.tar.gz" | sha256sum -c - || return 1
@@ -992,15 +1009,20 @@ write(root/"dynamic"/"teleport.yml", {
     "tcp":{"routers":{"tp":{"rule":"HostSNI("+chr(96)+host+chr(96)+")",
              "entryPoints":["websecure"],"service":"tp","tls":{"passthrough":True}}},
            "services":{"tp":{"loadBalancer":{"servers":[{"address":"127.0.0.1:10443"}]}}}}})
-write(root/"dynamic"/"website.yml", {"http":{
-    "routers":{"tp-website":http_router(site,"tp-website")},
-    "services":{"tp-website":{"loadBalancer":{"servers":[{"url":"http://127.0.0.1:18080"}]}}}}})
+if site != "-":
+    write(root/"dynamic"/"website.yml", {"http":{
+        "routers":{"tp-website":http_router(site,"tp-website")},
+        "services":{"tp-website":{"loadBalancer":{"servers":[{"url":"http://127.0.0.1:18080"}]}}}}})
+else:
+    (root/"dynamic"/"website.yml").unlink(missing_ok=True)
 write(root/"consumers.d"/"teleport.json", {"domain":host,"group":"root","resolver":"public"})
 TP_GATEWAY_CONFIG
+  if [[ $site != - ]]; then
   cat >"$TMP/site.html" <<'TP_SITE'
 <!doctype html><html lang="en"><meta charset="utf-8"><title>Welcome</title><h1>Welcome</h1><p>This website is online.</p></html>
 TP_SITE
   [[ -e $dir/site/index.html ]] || install -m 0644 "$TMP/site.html" "$dir/site/index.html" || return 1
+  fi
   cat >"$dir/hooks.d/teleport" <<'TP_HOOK'
 #!/bin/sh
 if systemctl is-active --quiet teleport.service; then
@@ -1025,6 +1047,7 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 TP_UNIT
+  if [[ $site != - ]]; then
   cat >/etc/systemd/system/tp-gateway-site.service <<'TP_UNIT'
 [Unit]
 Description=TP static HTTPS site backend
@@ -1040,6 +1063,7 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 TP_UNIT
+  fi
   cat >/etc/systemd/system/tp-gateway-cert-sync.service <<'TP_UNIT'
 [Unit]
 Description=Export Traefik ACME certificates to registered consumers
@@ -1069,7 +1093,8 @@ WantedBy=timers.target
 TP_UNIT
   systemctl daemon-reload || return 1
   open_proxy_port 443 || return 1
-  run 'Start HTTPS gateway' systemctl enable --now tp-gateway-site.service traefik.service || return 1
+  if [[ $site != - ]]; then run 'Start optional static website' systemctl enable --now tp-gateway-site.service || return 1; fi
+  run 'Start Traefik HTTPS gateway' systemctl enable --now traefik.service || return 1
   run 'Enable certificate synchronization' systemctl enable --now tp-gateway-cert-sync.path tp-gateway-cert-sync.timer || return 1
   local n
   for n in {1..60}; do
@@ -1087,17 +1112,24 @@ main_install(){
   existing_guard || return 1
   ask_domain 'Cluster FQDN (public DNS points to this host):'; CLUSTER=$ANSWER
   ask_node_name "$(hostname -s)"; local node=$ANSWER email cert key mode
-  local gateway=0 site= listen_host=0.0.0.0 listen_port
+  local gateway=0 site=- listen_host=0.0.0.0 listen_port
   if yesno 'Install shared Traefik TCP/443 gateway (ACME without port 80)?'; then
     gateway=1; CLUSTER_PORT=443; listen_host=127.0.0.1; listen_port=10443
-    ask_domain 'Separate public FQDN for static website:'; site=$ANSWER
-    [[ ${site,,} != "${CLUSTER,,}" ]] || { fail 'Website and Teleport need separate DNS names.'; return 1; }
-    getent ahosts "$site" >/dev/null || { fail 'Website DNS does not resolve.'; return 1; }
+    if yesno 'Install optional separate static website? (Not needed for Teleport or HYTR certificates)'; then
+      ask_domain 'Separate public FQDN for static website:'; site=$ANSWER
+      [[ ${site,,} != "${CLUSTER,,}" ]] || { fail 'Website and Teleport need separate DNS names.'; return 1; }
+      getent ahosts "$site" >/dev/null || { fail 'Website DNS does not resolve.'; return 1; }
+    fi
   else
     [[ ! -f /var/lib/tp-gateway/managed ]] || { fail 'Existing managed gateway; choose gateway mode to resume.'; return 1; }
     ask_proxy_port 443; CLUSTER_PORT=$ANSWER; listen_port=$CLUSTER_PORT
   fi
-  say "Teleport will listen on TCP/$CLUSTER_PORT; TCP/443 stays untouched when another port is selected."
+  if ((gateway)); then
+    say 'Traefik owns public TCP/443 and obtains the ACME certificate first.'
+    say 'Teleport will use the exported PEM on 127.0.0.1:10443; UDP/443 remains free.'
+  else
+    say "Teleport will listen on TCP/$CLUSTER_PORT; TCP/443 stays untouched when another port is selected."
+  fi
   if ((gateway)); then
     mode=4
   elif [[ $CLUSTER_PORT == 443 ]]; then
@@ -1128,12 +1160,14 @@ main_install(){
   time_check || return 1
   yesno "Install cluster $CLUSTER:$CLUSTER_PORT with node $node?" || return 0
   deployment_prepare cluster "$CLUSTER" "$CLUSTER_PORT" || return 1
-  install_package || return 1
   if ((gateway)); then
+    say 'Phase 1: install Traefik and obtain its ACME certificate.'
     gateway_prepare "$CLUSTER" "$site" "$email" || return 1
     cert=/etc/traefik/certificates/teleport/current/fullchain.pem
     key=/etc/traefik/certificates/teleport/current/privkey.pem
+    say 'Phase 2: install Teleport using the Traefik certificate.'
   fi
+  install_package || return 1
   if [[ $mode == 3 ]]; then
     certbot_issue "$CLUSTER" "$email" || return 1
     cert="/etc/letsencrypt/live/$CLUSTER/fullchain.pem"
@@ -1785,7 +1819,6 @@ main(){
       1|2)
         local action=$ANSWER
         if deps; then
-          if [[ $PM == apt ]]; then run 'Install YAML support' env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y python3-yaml || continue; else run 'Install YAML support' dnf -y install python3-pyyaml || continue; fi
           case "$action" in 1) main_install || say 'Installation stopped; inspect log before retrying.';; 2) agent_install || say 'Installation stopped; inspect log before retrying.';; esac
         fi;;
       4) dns_restore || :;;
