@@ -66,10 +66,11 @@ route["http"]["serversTransports"]["tp-verified"]["rootCAs"]=[str(p/"ca.pem")]
 route["tls"]={"certificates":[{"certFile":str(p/"cert.pem"),"keyFile":str(p/"key.pem")}]}
 (p/"dynamic/teleport.yml").write_text(json.dumps(route))
 PY
-"$teleport" start --config="$tmp/tp.yaml" >"$tmp/teleport.log" 2>&1 & tp_pid=$!
+SSL_CERT_FILE="$tmp/ca.pem" "$teleport" start --config="$tmp/tp.yaml" >"$tmp/teleport.log" 2>&1 & tp_pid=$!
 "$tmp/traefik" --configFile="$tmp/traefik.yml" >"$tmp/traefik.log" 2>&1 & tr_pid=$!
 req=(curl -q --noproxy '*' --cacert "$tmp/ca.pem" --resolve "$host:443:127.0.0.1" --max-time 5)
 for i in {1..60}; do
+  kill -0 "$tp_pid" && kill -0 "$tr_pid" || { echo "Test service exited before readiness" >&2; exit 1; }
   if "${req[@]}" -fsS "https://$host/webapi/ping" >"$tmp/ping.json"; then break; fi
   sleep 2
 done
