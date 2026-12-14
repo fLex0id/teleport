@@ -15,6 +15,66 @@ for p in '' 0 000 065536 65536 443x -1 22/tcp; do reject port_ok "$p"; done
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 LOG=$scratch/log
+
+# Public DNS preflight: synthetic dig responses, no network or host changes.
+(
+  dig(){
+    local resolver=$1 rr=$3 status=NOERROR addr=''
+    case "$DNS_CASE" in
+      nx) status=NXDOMAIN;;
+      ipv4) [[ $rr != A ]] || addr=192.0.2.10;;
+      ipv6) [[ $rr != AAAA ]] || addr=2001:db8::10;;
+      dual) if [[ $rr == A ]]; then addr=192.0.2.10; else addr=2001:db8::10; fi;;
+      mismatch) if [[ $resolver == @1.1.1.1 && $rr == A ]]; then addr=192.0.2.10; fi;;
+      servfail) if [[ $resolver == @1.1.1.1 ]]; then status=SERVFAIL; elif [[ $rr == A ]]; then addr=192.0.2.10; fi;;
+      unreachable) return 9;;
+      fallback) [[ $resolver != @1.1.1.1 ]] || return 9; [[ $rr != A ]] || addr=192.0.2.10;;
+      tcp) [[ $* == *+tcp ]] || return 9; [[ $rr != A ]] || addr=192.0.2.10;;
+      empty) :;;
+    esac
+    printf ';; ->>HEADER<<- opcode: QUERY, status: %s, id: 1\n' "$status"
+    if [[ -n $addr ]]; then printf 'example.test. 60 IN %s %s\n' "$rr" "$addr"; fi
+    return 0
+  }
+  getent(){ printf '127.0.0.1 example.test\n'; }
+  DNS_CASE=nx; if public_dns_check example.test dual; then echo 'Unexpected success: public_dns_check example.test dual' >&2; exit 1; fi
+  DNS_CASE=empty; if public_dns_check example.test dual; then echo 'Unexpected success: public_dns_check example.test dual' >&2; exit 1; fi
+  DNS_CASE=ipv4; public_dns_check example.test dual
+  DNS_CASE=ipv6; public_dns_check example.test dual
+  if public_dns_check example.test ipv4; then echo 'Unexpected success' >&2; exit 1; fi
+  DNS_CASE=dual; public_dns_check example.test dual
+  DNS_CASE=mismatch; if public_dns_check example.test dual; then echo 'Unexpected success: public_dns_check example.test dual' >&2; exit 1; fi
+  DNS_CASE=servfail; if public_dns_check example.test dual; then echo 'Unexpected success: public_dns_check example.test dual' >&2; exit 1; fi
+  DNS_CASE=unreachable; if public_dns_check example.test dual; then echo 'Unexpected success: public_dns_check example.test dual' >&2; exit 1; fi
+  DNS_CASE=fallback; public_dns_check example.test dual
+  DNS_CASE=tcp; public_dns_check example.test dual
+  DNS_CASE=nx
+  yesno(){ DNS_CASE=ipv4; return 0; }
+  public_dns_preflight example.test dual
+)
+ok 'public DNS preflight: NXDOMAIN despite hosts, NODATA, IPv4/IPv6/dual, disagreement, SERVFAIL, transport fallback and retry'
+(
+  systemctl(){ return 0; }
+  gateway_cert_ready(){ [[ $CERT_CASE == ready ]]; }
+  gateway_acme_error(){ [[ $CERT_CASE == failed ]] && printf 'Unable to obtain ACME certificate for example.test\n'; }
+  sleep(){ :; }
+  CERT_CASE=ready; gateway_wait_certificate /unused example.test
+  CERT_CASE=failed; if gateway_wait_certificate /unused example.test; then echo 'Unexpected success: gateway_wait_certificate /unused example.test' >&2; exit 1; fi
+  CERT_CASE=pending; journalctl(){ printf 'mock journal\n'; }; if gateway_wait_certificate /unused example.test; then echo 'Unexpected success: gateway_wait_certificate /unused example.test' >&2; exit 1; fi
+)
+ok 'ACME wait distinguishes exported certificate, explicit failure and timeout'
+(
+  tmpcert="$scratch/cert-check/certificates/teleport/current"
+  mkdir -p "$tmpcert"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=example.test \
+    -keyout "$tmpcert/privkey.pem" -out "$tmpcert/fullchain.pem" >/dev/null 2>&1
+  gateway_cert_ready "$scratch/cert-check" example.test
+  if gateway_cert_ready "$scratch/cert-check" other.test; then echo 'Unexpected success' >&2; exit 1; fi
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$tmpcert/privkey.pem" >/dev/null 2>&1
+  if gateway_cert_ready "$scratch/cert-check" example.test; then echo 'Unexpected success' >&2; exit 1; fi
+)
+ok 'exported PEM readiness checks hostname and private key match'
+
 STATE=$scratch/port-state
 mkdir -p "$STATE"
 deployment_begin agent teleport.example.com 8443
@@ -48,7 +108,7 @@ ok 'tar and gzip installed on APT and DNF'
 # The installer version must survive reading OS metadata.
 if [[ -d /run/systemd/system && -r /etc/os-release ]]; then
   detect
-  [[ $VERSION == 2.3.3 ]]
+  [[ $VERSION == 2.3.4 ]]
   ok 'installer version survives os-release detection'
 fi
 run 'Success status' true; ok 'run preserves successful status'

@@ -5,7 +5,7 @@ set -Eeuo pipefail
 umask 077
 TP_ORIGINAL_LOCALE=${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}
 export LC_ALL=C
-VERSION=2.3.3
+VERSION=2.3.4
 BASE=https://flex0id.github.io/teleport
 REPO_HOST=flex0id.github.io
 REPO_IPS=(185.199.108.153 185.199.109.153 185.199.110.153 185.199.111.153)
@@ -659,7 +659,112 @@ token_menu(){
   say 'One-hour node enrollment token. Keep it private.'
   tctl tokens add --type=node --ttl=1h --format=text
 }
+# Query public recursive DNS directly, bypassing NSS, /etc/hosts and local caches.
+# A transport failure is distinct from a DNS response (including negative answers).
+public_dns_query(){
+  local resolver=$1 host=$2 rr=$3 reply status addresses transport
+  for transport in +notcp +tcp; do
+    reply=$(dig @"$resolver" "$host." "$rr" +time=2 +tries=1 +noall +comments +answer "$transport" 2>/dev/null) || continue
+    status=$(printf '%s\n' "$reply" | sed -n 's/.*status: \([A-Z0-9_]*\),.*/\1/p' | head -n 1)
+    [[ -n $status ]] || continue
+    if [[ $status == NOERROR ]]; then
+      addresses=$(printf '%s\n' "$reply" | awk -v rr="$rr" '$3=="IN" && $4==rr {print $5}' | sort -u | paste -sd, -)
+      [[ -n $addresses ]] || status=NODATA
+      printf '%s|%s\n' "$status" "$addresses"
+    else
+      printf '%s|\n' "$status"
+    fi
+    return 0
+  done
+  printf 'UNREACHABLE|\n'
+}
+dns_report(){ printf '%s\n' "$*" | tee -a "$LOG"; }
+public_dns_check(){
+  local host=$1 mode=$2 resolver a aaaa s4 s6 v4 v6 signature baseline='' count=0 bad=0
+  domain_ok "$host" || return 1
+  command -v dig >/dev/null || { fail 'Missing dig (dnsutils/bind-utils).'; return 1; }
+  dns_report "Public DNS check: $host (independent of /etc/hosts)"
+  for resolver in 1.1.1.1 8.8.8.8; do
+    a=$(public_dns_query "$resolver" "$host" A)
+    aaaa=$(public_dns_query "$resolver" "$host" AAAA)
+    IFS='|' read -r s4 v4 <<<"$a"
+    IFS='|' read -r s6 v6 <<<"$aaaa"
+    dns_report "  $resolver A: $s4 ${v4:-} / AAAA: $s6 ${v6:-}"
+    case "$s4" in NOERROR|NODATA|UNREACHABLE) ;; *) bad=1;; esac
+    case "$s6" in NOERROR|NODATA|UNREACHABLE) ;; *) bad=1;; esac
+    if [[ $s4 == UNREACHABLE || $s6 == UNREACHABLE ]]; then
+      dns_report "  [WARN] Incomplete DNS response from $resolver."
+      continue
+    fi
+    [[ $s4 == NOERROR || $s4 == NODATA ]] && [[ $s6 == NOERROR || $s6 == NODATA ]] || continue
+    signature="$s4/$s6"
+    if [[ -n $baseline && $baseline != "$signature" ]]; then
+      dns_report '[WARN] Public resolvers disagree on address-family availability.'
+      bad=1
+    fi
+    baseline=$signature
+    count=$((count+1))
+    if [[ $s4 != NOERROR && $s6 != NOERROR ]]; then bad=1; fi
+    if [[ $mode == ipv4 && $s4 != NOERROR ]]; then
+      dns_report '[ERROR] Direct Teleport mode requires a public A record.'
+      bad=1
+    fi
+    if [[ $mode == ipv4 && $s6 == NOERROR ]]; then
+      dns_report '[WARN] AAAA is published but direct Teleport listens on IPv4. Ensure IPv6 validation is served externally or remove the stale record.'
+    fi
+  done
+  if (( bad || count == 0 )); then
+    dns_report '[ERROR] Public DNS is not ready. Check records, negative-cache TTL and DNS reachability; ACME request not submitted by this attempt.'
+    return 1
+  fi
+  dns_report '[OK] Public DNS records available. Verify every published address reaches the ACME listener.'
+}
+public_dns_preflight(){
+  local host=$1 mode=$2
+  until public_dns_check "$host" "$mode"; do
+    yesno 'Retry public DNS verification (no new ACME request)?' || return 1
+  done
+}
+
 # TP gateway owns TCP/443 only; independent services may use UDP/443.
+gateway_cert_ready(){
+  local dir=$1 host=$2 cert key cert_pub key_pub
+  cert="$dir/certificates/teleport/current/fullchain.pem"
+  key="$dir/certificates/teleport/current/privkey.pem"
+  [[ -s $cert && -s $key ]] || return 1
+  openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1 || return 1
+  openssl x509 -in "$cert" -noout -checkhost "$host" 2>/dev/null | grep -Fq 'does match certificate' || return 1
+  cert_pub=$(openssl x509 -in "$cert" -noout -pubkey 2>/dev/null) || return 1
+  key_pub=$(openssl pkey -in "$key" -pubout 2>/dev/null) || return 1
+  [[ -n $cert_pub && $cert_pub == "$key_pub" ]]
+}
+gateway_acme_error(){
+  local host=$1 invocation
+  invocation=$(systemctl show -p InvocationID --value traefik.service 2>/dev/null) || return 1
+  [[ $invocation =~ ^[0-9a-f]{32}$ && $invocation != 00000000000000000000000000000000 ]] || return 1
+  journalctl "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager -o cat 2>/dev/null |
+    grep -F 'Unable to obtain ACME certificate' | grep -Fi -- "$host" | tail -n 1
+}
+gateway_wait_certificate(){
+  local dir=$1 host=$2 n error
+  for n in {1..60}; do
+    if systemctl start tp-gateway-cert-sync.service >/dev/null 2>&1 && gateway_cert_ready "$dir" "$host"; then
+      dns_report '[OK] ACME certificate exported; hostname, expiry and key match verified.'
+      return 0
+    fi
+    if error=$(gateway_acme_error "$host") && [[ -n $error ]]; then
+      dns_report "[ERROR] Traefik ACME failure: $error"
+      fail 'Resolve the ACME error, then resume installation (menu 9).'
+      return 1
+    fi
+    sleep 3
+  done
+  dns_report '[ERROR] Certificate not ready: inspect ACME and certificate-export journals below.'
+  journalctl -u traefik -b -n 20 --no-pager -o cat 2>&1 | tee -a "$LOG" || :
+  journalctl -u tp-gateway-cert-sync.service -b -n 15 --no-pager -o cat 2>&1 | tee -a "$LOG" || :
+  fail 'ACME issuance or certificate export incomplete. Resume installation (menu 9) after resolving the error.'
+}
+
 gateway_prepare(){
   local host=$1 email=$2 dir=/etc/traefik state=/var/lib/tp-gateway
   local version=3.8.1
@@ -1065,18 +1170,19 @@ WantedBy=timers.target
 TP_UNIT
   systemctl daemon-reload || return 1
   open_proxy_port 443 || return 1
+  local was_active=0
+  if systemctl is-active --quiet traefik.service; then was_active=1; fi
   run 'Start Traefik HTTPS gateway' systemctl enable --now traefik.service || return 1
   run 'Enable certificate synchronization' systemctl enable --now tp-gateway-cert-sync.path tp-gateway-cert-sync.timer || return 1
-  local n
-  for n in {1..60}; do
+  # enable --now does not restart an already running failed ACME resolver.
+  # Only an unfinished deployment enters gateway_prepare; retain ACME storage.
+  if ((was_active)); then
     systemctl start tp-gateway-cert-sync.service >/dev/null 2>&1 || :
-    if [[ -s $dir/certificates/teleport/current/fullchain.pem && -s $dir/certificates/teleport/current/privkey.pem ]] &&
-      openssl x509 -in "$dir/certificates/teleport/current/fullchain.pem" -noout -checkend 0 >/dev/null; then
-      return 0
+    if ! gateway_cert_ready "$dir" "$host"; then
+      run 'Retry Traefik ACME after DNS verification' systemctl restart traefik.service || return 1
     fi
-    sleep 3
-  done
-  fail 'ACME certificate pending. Check DNS A/AAAA, inbound TCP/443, journalctl -u traefik and retry installation.'
+  fi
+  gateway_wait_certificate "$dir" "$host"
 }
 
 main_install(){
@@ -1123,7 +1229,13 @@ main_install(){
     [[ -z $(ss -Hlt '( sport = :80 )') ]] || { fail 'TCP/80 is occupied: certbot standalone HTTP-01 cannot issue or renew. Use existing PEM certificates.'; return 1; }
     say 'Certbot HTTP-01 requires TCP/80 reachable from the Internet for issuance and renewal.'
   fi
-  getent ahosts "$CLUSTER" || { fail 'Cluster domain does not resolve.'; return 1; }
+  if ((gateway)); then
+    public_dns_preflight "$CLUSTER" dual || return 1
+  elif [[ $mode == 1 || $mode == 3 ]]; then
+    public_dns_preflight "$CLUSTER" ipv4 || return 1
+  else
+    getent ahosts "$CLUSTER" || { fail 'Cluster domain does not resolve.'; return 1; }
+  fi
   time_check || return 1
   yesno "Install cluster $CLUSTER:$CLUSTER_PORT with node $node?" || return 0
   deployment_prepare cluster "$CLUSTER" "$CLUSTER_PORT" || return 1
