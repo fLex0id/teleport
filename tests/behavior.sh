@@ -37,15 +37,15 @@ LOG=$scratch/log
     return 0
   }
   getent(){ printf '127.0.0.1 example.test\n'; }
-  DNS_CASE=nx; ! public_dns_check example.test dual
-  DNS_CASE=empty; ! public_dns_check example.test dual
+  DNS_CASE=nx; if public_dns_check example.test dual; then echo 'Unexpected success: public_dns_check example.test dual' >&2; exit 1; fi
+  DNS_CASE=empty; if public_dns_check example.test dual; then echo 'Unexpected success: public_dns_check example.test dual' >&2; exit 1; fi
   DNS_CASE=ipv4; public_dns_check example.test dual
   DNS_CASE=ipv6; public_dns_check example.test dual
-  ! public_dns_check example.test ipv4
+  if public_dns_check example.test ipv4; then echo 'Unexpected success' >&2; exit 1; fi
   DNS_CASE=dual; public_dns_check example.test dual
-  DNS_CASE=mismatch; ! public_dns_check example.test dual
-  DNS_CASE=servfail; ! public_dns_check example.test dual
-  DNS_CASE=unreachable; ! public_dns_check example.test dual
+  DNS_CASE=mismatch; if public_dns_check example.test dual; then echo 'Unexpected success: public_dns_check example.test dual' >&2; exit 1; fi
+  DNS_CASE=servfail; if public_dns_check example.test dual; then echo 'Unexpected success: public_dns_check example.test dual' >&2; exit 1; fi
+  DNS_CASE=unreachable; if public_dns_check example.test dual; then echo 'Unexpected success: public_dns_check example.test dual' >&2; exit 1; fi
   DNS_CASE=fallback; public_dns_check example.test dual
   DNS_CASE=tcp; public_dns_check example.test dual
   DNS_CASE=nx
@@ -59,8 +59,8 @@ ok 'public DNS preflight: NXDOMAIN despite hosts, NODATA, IPv4/IPv6/dual, disagr
   gateway_acme_error(){ [[ $CERT_CASE == failed ]] && printf 'Unable to obtain ACME certificate for example.test\n'; }
   sleep(){ :; }
   CERT_CASE=ready; gateway_wait_certificate /unused example.test
-  CERT_CASE=failed; ! gateway_wait_certificate /unused example.test
-  CERT_CASE=pending; journalctl(){ printf 'mock journal\n'; }; ! gateway_wait_certificate /unused example.test
+  CERT_CASE=failed; if gateway_wait_certificate /unused example.test; then echo 'Unexpected success: gateway_wait_certificate /unused example.test' >&2; exit 1; fi
+  CERT_CASE=pending; journalctl(){ printf 'mock journal\n'; }; if gateway_wait_certificate /unused example.test; then echo 'Unexpected success: gateway_wait_certificate /unused example.test' >&2; exit 1; fi
 )
 ok 'ACME wait distinguishes exported certificate, explicit failure and timeout'
 (
@@ -69,9 +69,9 @@ ok 'ACME wait distinguishes exported certificate, explicit failure and timeout'
   openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=example.test \
     -keyout "$tmpcert/privkey.pem" -out "$tmpcert/fullchain.pem" >/dev/null 2>&1
   gateway_cert_ready "$scratch/cert-check" example.test
-  ! gateway_cert_ready "$scratch/cert-check" other.test
+  if gateway_cert_ready "$scratch/cert-check" other.test; then echo 'Unexpected success' >&2; exit 1; fi
   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$tmpcert/privkey.pem" >/dev/null 2>&1
-  ! gateway_cert_ready "$scratch/cert-check" example.test
+  if gateway_cert_ready "$scratch/cert-check" example.test; then echo 'Unexpected success' >&2; exit 1; fi
 )
 ok 'exported PEM readiness checks hostname and private key match'
 
