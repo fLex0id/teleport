@@ -109,7 +109,8 @@ repo_gpgcheck=1
 gpgcheck=0
 gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-flex0id-teleport.asc
 skip_if_unavailable=0
-metadata_expire=1h
+# Check for new signed metadata at each DNF refresh, even just after a release.
+metadata_expire=0
 REPO
     chmod 644 /etc/yum.repos.d/flex0id-teleport.repo
     # Disable vendor-specific repositories, preserving unrelated sections.

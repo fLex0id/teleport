@@ -10,10 +10,27 @@ on:
       - 'tests/**'
       - 'gateway/**'
       - .github/workflows/deploy-tests.yml
+      - .github/workflows/teleport-packages.yml
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  package-clients:
+    # Check proposed client configuration against the live repo without deploying.
+    # The publisher runs this check on main after deployment.
+    if: github.event_name == 'workflow_dispatch' || (github.ref_type == 'branch' && github.ref_name != 'main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Query the signed public repository from Rocky 10 and Ubuntu 24.04
+        run: |
+          set -Eeuo pipefail
+          curl -4fsSL --proto '=https' --retry 3 --max-time 30 \
+            https://flex0id.github.io/teleport/selected-packages.tsv -o "$RUNNER_TEMP/selected.tsv"
+          bash tests/package-clients.sh "$RUNNER_TEMP/selected.tsv"
   static:
     runs-on: ubuntu-24.04
     steps:
