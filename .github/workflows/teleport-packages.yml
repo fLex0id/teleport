@@ -26,38 +26,56 @@ concurrency:
 
 jobs:
   release-relay:
-    if: github.event_name == 'release'
+    name: Publish release and wait for client verification
+    if: github.event_name == 'release' || (github.event_name == 'schedule' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     permissions:
       actions: write
       contents: read
-    steps:
-      - name: Dispatch trusted publisher on main
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run teleport-packages.yml --repo "$GITHUB_REPOSITORY" --ref main
-
-  reconcile:
-    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      actions: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Compare release selection with public repository
+        if: github.event_name == 'schedule'
+        with:
+          persist-credentials: false
+      - name: Reconcile releases, installers and public indexes
+        if: github.event_name == 'schedule'
+        id: reconcile
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
           gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
           python3 -I select-releases.py "$RUNNER_TEMP/releases.json" "$RUNNER_TEMP/selected.tsv"
-          if curl -4fsSL --proto '=https' --connect-timeout 10 --max-time 30 -H 'Cache-Control: no-cache' "https://flex0id.github.io/teleport/selected-packages.tsv" -o "$RUNNER_TEMP/public.tsv" &&
-             cmp -s "$RUNNER_TEMP/selected.tsv" "$RUNNER_TEMP/public.tsv"; then
-            echo "Published package selection is current"
+          if bash tests/verify-public.sh "$RUNNER_TEMP/selected.tsv"; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
           else
-            gh workflow run teleport-packages.yml --repo "$GITHUB_REPOSITORY" --ref main
+            echo "::warning::Repository out of sync. Requesting a fresh publication on main."
           fi
+      - name: Dispatch trusted publisher on main and propagate its result
+        if: steps.reconcile.outputs.current != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          id=$(gh api --method POST -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "$api/workflows/teleport-packages.yml/dispatches" -f ref=main --jq '.workflow_run_id')
+          [[ $id =~ ^[0-9]+$ ]]
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+          echo "[Публикация и проверка DNF и APT]($url)" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Watch exactly this dispatch, including queue time. Never use the newest run by SHA.
+          for attempt in {1..180}; do
+            sleep 10
+            result=$(gh api "$api/runs/$id" --jq '.conclusion // "pending"') || continue
+            case "$result" in
+              pending) continue ;;
+              success) echo "DNF и APT подтвердили публикацию." >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+              *) echo "::error::Publisher finished with $result — $url"; exit 1 ;;
+            esac
+          done
+          echo "::error::Timed out waiting for $url"
+          exit 1
 
   build:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
@@ -81,6 +99,7 @@ jobs:
           bash tests/behavior.sh
           bash tests/firewalld.sh
           python3 -I tests/release-selection-test.py
+          python3 -I tests/publication-test.py
       - name: Validate actual Teleport HTTPS and WebSocket routing
         run: sudo bash tests/gateway-routing.sh
       - name: Validate real UFW before publication
@@ -121,44 +140,26 @@ jobs:
   verify-public:
     needs: [build, deploy]
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       - name: Verify published installer, versions, signed indexes and package URLs
         env:
           EXPECTED_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
           [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          base=https://flex0id.github.io/teleport
-          cd "$RUNNER_TEMP"
-          mkdir -p public-check
-          cd public-check
-          fetch() {
-            curl -4fsSL --proto '=https' --connect-timeout 10 --max-time 30 -H 'Cache-Control: no-cache' "$base/$1" -o "$1"
-          }
-          verify() {
-            fetch publication.sha256 || return 1
-            printf '%s  %s\n' "$EXPECTED_SHA256" publication.sha256 | sha256sum -c - || return 1
-            while read -r hash path; do
-              [[ "$hash" =~ ^[0-9a-f]{64}$ && "$path" =~ ^[A-Za-z0-9_./-]+$ && "$path" != /* && "$path" != *..* ]] || return 1
-              mkdir -p "$(dirname "$path")" || return 1
-              fetch "$path" || return 1
-            done < publication.sha256
-            sha256sum -c publication.sha256 || return 1
-            while IFS=$'\t' read -r package tag version rpm deb rpm_sha deb_sha; do
-              curl -4fsSLI --proto '=https' --connect-timeout 10 --max-time 30 "$base/rpm/x86_64/$rpm" >/dev/null || return 1
-              curl -4fsSLI --proto '=https' --connect-timeout 10 --max-time 30 "$base/apt/pool/main/$deb" >/dev/null || return 1
-            done < selected-packages.tsv
-          }
-          for attempt in {1..18}; do
-            if verify; then
-              echo "Public repository verified:"
-              cat current-release.txt current-connect-release.txt
-              grep -E '^VERSION=' tp.sh
-              exit 0
-            fi
-            sleep 10
-          done
-          echo "::error::Public package repository does not match the signed build or package URLs are unavailable"
-          exit 1
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          python3 -I select-releases.py "$RUNNER_TEMP/releases.json" "$RUNNER_TEMP/selected.tsv"
+          bash tests/verify-public.sh "$RUNNER_TEMP/selected.tsv" "$EXPECTED_SHA256"
+      - name: Confirm release candidates with DNF on Rocky 10 and APT on Ubuntu 24.04
+        run: |
+          set -Eeuo pipefail
+          bash tests/package-clients.sh "$RUNNER_TEMP/selected.tsv"
+          awk -F '\t' '{print "- " $1 " " $3 " — DNF (Rocky Linux 10) и APT (Ubuntu 24.04) ✅"}' \
+            "$RUNNER_TEMP/selected.tsv" >> "$GITHUB_STEP_SUMMARY"

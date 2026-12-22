@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: bash -n tp.sh && bash -n tests/deploy-test.sh && bash -n tests/ufw-integration.sh
       - run: shellcheck --severity=error tp.sh tests/deploy-test.sh tests/ufw-integration.sh
-      - run: shellcheck --severity=warning install-repo.sh setup-publisher.sh build-repo.sh
+      - run: shellcheck --severity=warning install-repo.sh setup-publisher.sh build-repo.sh tests/{package-clients,verify-public}.sh
   behavior:
     runs-on: ubuntu-24.04
     steps:
@@ -46,6 +46,7 @@ jobs:
       - run: bash tests/deploy-test.sh
       - run: bash tests/behavior.sh && bash tests/firewalld.sh
       - run: python3 -I tests/release-selection-test.py
+      - run: python3 -I tests/publication-test.py
   ufw-integration:
     runs-on: ubuntu-24.04
     steps:
