@@ -5,7 +5,11 @@ set -Eeuo pipefail
 umask 077
 TP_ORIGINAL_LOCALE=${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}
 export LC_ALL=C
-VERSION=2.3.4
+VERSION=2.3.5
+TRAEFIK_VERSION=3.8.3
+TRAEFIK_ARCHIVE=363fd1d499dd6a17b9acab8650a254f9d3581f115c0d46c8f6ad21fc98743cd1
+TRAEFIK_ELF=7cf1b1e1abfae88f3786b3e3aad80360d9924d181e4aae49002dc9333148a95d
+TRAEFIK_381_ELF=3a727a823053b5bbe3a6d2a3dff4c6cc29d267f326f9d8fad8b7c81a202de2e7
 BASE=https://flex0id.github.io/teleport
 REPO_HOST=flex0id.github.io
 REPO_IPS=(185.199.108.153 185.199.109.153 185.199.110.153 185.199.111.153)
@@ -63,7 +67,7 @@ ui_prompt(){ printf '%s%s%s' "$UI_CYAN" "$1" "$UI_RESET"; }
 fail(){ say "[ERROR] $*" >&2; return 1; }
 ask(){ local v; IFS= read -r -p "$1 " v </dev/tty || exit 130; ANSWER=$v; }
 yesno(){ while :; do ask "$1 [y/N]"; case "$ANSWER" in y|Y|yes|YES) return 0;; ''|n|N|no|NO) return 1;; *) say 'Enter y or n.';; esac; done; }
-choice(){ while :; do ask "$1"; case "$ANSWER" in '') ANSWER=$2;; esac; if [[ $ANSWER =~ ^[0-9]$ ]] && (( ANSWER <= $3 )); then return; fi; say 'Invalid choice. Try again.'; done; }
+choice(){ while :; do ask "$1"; case "$ANSWER" in '') ANSWER=$2;; esac; if [[ $ANSWER =~ ^([0-9]|1[01])$ ]] && (( ANSWER <= $3 )); then return; fi; say 'Invalid choice. Try again.'; done; }
 port_ok(){ [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 )); }
 ask_proxy_port(){
   local default=${1:-443}
@@ -765,10 +769,78 @@ gateway_wait_certificate(){
   fail 'ACME issuance or certificate export incomplete. Resume installation (menu 9) after resolving the error.'
 }
 
+gateway_download(){
+  local version=$TRAEFIK_VERSION
+  curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 180 "https://github.com/traefik/traefik/releases/download/v$version/traefik_v${version}_linux_amd64.tar.gz" -o "$TMP/traefik.tar.gz" || return 1
+  printf '%s  %s\n' "$TRAEFIK_ARCHIVE" "$TMP/traefik.tar.gz" | sha256sum -c - || return 1
+  tar -xOzf "$TMP/traefik.tar.gz" traefik >"$TMP/traefik" || return 1
+  printf '%s  %s\n' "$TRAEFIK_ELF" "$TMP/traefik" | sha256sum -c -
+}
+gateway_running(){
+  local pid
+  pid=$(systemctl show -p MainPID --value traefik.service) || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef /usr/local/bin/traefik ]]
+}
+gateway_activate(){
+  local next
+  next=$(mktemp /usr/local/bin/.traefik.XXXXXXXX) || return 1
+  if ! install -m 0755 "$1" "$next" || ! printf '%s  %s\n' "$2" "$next" | sha256sum -c - ||
+     ! mv -Tf "$next" /usr/local/bin/traefik; then
+    rm -f -- "$next"
+    return 1
+  fi
+  systemctl restart traefik.service && wait_cluster && gateway_running
+}
+# Only the managed executable changes. Keep the existing unit, routes and ACME store.
+gateway_change(){
+  local bin=/usr/local/bin/traefik state=/var/lib/tp-gateway current wanted source
+  local CLUSTER CLUSTER_PORT=443 site email extra
+  [[ -f $state/managed && ! -L $state/managed && ! -L $state &&
+     -f $STATE/role && $(<"$STATE/role") == cluster && ! -e $STATE/deployment.pending &&
+     -f $bin && ! -L $bin && $(stat -c '%u:%a' "$bin") == 0:755 &&
+     $(systemctl show -p FragmentPath --value traefik.service) == /etc/systemd/system/traefik.service ]] ||
+    { fail 'Expected a completed TP-managed gateway.'; return 1; }
+  read -r CLUSTER site email extra <"$state/managed" || return 1
+  domain_ok "$CLUSTER" && [[ -n $site && -n $email && -z $extra ]] || return 1
+  current=$(sha256sum "$bin") || return 1
+  current=${current%% *}
+  [[ $current == "$TRAEFIK_381_ELF" || $current == "$TRAEFIK_ELF" ]] ||
+    { fail 'Unknown Traefik binary. Refusing replacement.'; return 1; }
+  if systemctl is-active --quiet traefik.service; then
+    gateway_running || { fail 'Running Traefik differs from the managed file.'; return 1; }
+  elif [[ $1 != rollback ]]; then
+    fail 'Managed Traefik is not running.'; return 1
+  fi
+  case $1 in
+    update) wanted=$TRAEFIK_ELF; source=$TMP/traefik ;;
+    rollback) wanted=$TRAEFIK_381_ELF; source=$state/traefik-3.8.1 ;;
+    *) return 1 ;;
+  esac
+  if [[ $current == "$wanted" ]]; then
+    gateway_running && say '[OK] Requested Traefik already running.'
+    return $?
+  fi
+  if [[ $1 == update ]]; then
+    [[ ! -L $state/traefik-3.8.1 && ! -d $state/traefik-3.8.1 ]] || return 1
+    gateway_download || return 1
+    install -m 0600 "$bin" "$state/traefik-3.8.1" || return 1
+  else
+    [[ -f $source && ! -L $source ]] || { fail 'No saved Traefik 3.8.1.'; return 1; }
+  fi
+  install -m 0600 "$bin" "$TMP/traefik.before" || return 1
+  if gateway_activate "$source" "$wanted"; then
+    say "[OK] Traefik $1 complete. Teleport HTTPS verified."
+    return 0
+  fi
+  if ! cmp -s "$TMP/traefik.before" "$bin"; then
+    say '[ERROR] Activation failed. Restoring previous Traefik.'
+    gateway_activate "$TMP/traefik.before" "$current" || fail 'Recovery failed. Inspect traefik.service from the console.'
+  fi
+  return 1
+}
+
 gateway_prepare(){
   local host=$1 email=$2 dir=/etc/traefik state=/var/lib/tp-gateway
-  local version=3.8.1
-  local digest=555c207423f39f74acc204f5e791b64e953959c6b9394c62a144361a259fdc40
   domain_ok "$host" || return 1
   command -v tar >/dev/null && command -v gzip >/dev/null || { fail 'Missing tar or gzip; install prerequisites first.'; return 1; }
   if [[ -e $dir && ! -f $state/managed ]]; then fail 'Unmanaged Traefik configuration exists; refusing overwrite.'; return 1; fi
@@ -794,9 +866,7 @@ gateway_prepare(){
   fi
   install -d -m 0755 "$dir" "$dir/dynamic" "$dir/certificates" /usr/local/lib/tp-gateway || return 1
   install -d -m 0700 "$dir/consumers.d" "$dir/hooks.d" || return 1
-  curl -fsSL --proto '=https' --retry 3 --connect-timeout 15 --max-time 180 "https://github.com/traefik/traefik/releases/download/v$version/traefik_v${version}_linux_amd64.tar.gz" -o "$TMP/traefik.tar.gz" || return 1
-  printf '%s  %s\n' "$digest" "$TMP/traefik.tar.gz" | sha256sum -c - || return 1
-  tar -xOzf "$TMP/traefik.tar.gz" traefik >"$TMP/traefik" || return 1
+  gateway_download || return 1
   install -m 0755 "$TMP/traefik" /usr/local/bin/traefik || return 1
   cat >"$TMP/cert-sync.py" <<'TP_CERT_SYNC_PY'
 #!/usr/bin/env python3
@@ -1178,8 +1248,8 @@ TP_UNIT
   # Only an unfinished deployment enters gateway_prepare; retain ACME storage.
   if ((was_active)); then
     systemctl start tp-gateway-cert-sync.service >/dev/null 2>&1 || :
-    if ! gateway_cert_ready "$dir" "$host"; then
-      run 'Retry Traefik ACME after DNS verification' systemctl restart traefik.service || return 1
+    if ! gateway_running || ! gateway_cert_ready "$dir" "$host"; then
+      run 'Restart managed Traefik for resumed deployment' systemctl restart traefik.service || return 1
     fi
   fi
   gateway_wait_certificate "$dir" "$host"
@@ -1889,9 +1959,15 @@ main(){
     ui_item 7 "$(ui_text 'Состояние и проверка репозитория' 'Status and repository check')"
     ui_item 8 "$(ui_text 'OpenSSH: отключение и восстановление' 'OpenSSH: disable and restore')"
     ui_item 9 "$(ui_text 'Продолжить прерванную установку' 'Resume interrupted installation')"
+    local last=9
+    if [[ -f /var/lib/tp-gateway/managed && -f $STATE/role && $(<"$STATE/role") == cluster ]]; then
+      last=11
+      ui_item 10 "$(ui_text 'Обновить Traefik' 'Update Traefik') $TRAEFIK_VERSION"
+      ui_item 11 "$(ui_text 'Откатить Traefik к сохранённой 3.8.1' 'Restore saved Traefik 3.8.1')"
+    fi
     ui_item 0 "$(ui_text 'Выход' 'Exit')"
     ui_hint "$(ui_text 'Доступ к репозиторию:' 'Repository access:') $REPO_DNS_MODE"
-    choice "$(ui_prompt "$(ui_text 'Выбор [0]:' 'Choice [0]:')")" 0 9
+    choice "$(ui_prompt "$(ui_text 'Выбор [0]:' 'Choice [0]:')")" 0 "$last"
     case "$ANSWER" in
       0) return 0;;
       3) dns_change || say "DNS change unsuccessful."; if ((DNS_PENDING)); then dns_restore || :; DNS_PENDING=0; fi;;
@@ -1905,6 +1981,12 @@ main(){
       6) token_menu || say 'Could not create token.';;
       8) ssh_menu;;
       9) deployment_resume || say 'Resume unsuccessful; inspect the log.';;
+      10|11)
+        local operation=update
+        [[ $ANSWER == 10 ]] || operation=rollback
+        if yesno "Traefik $operation restarts TCP/443 and may disconnect this session. Continue from an independent console?"; then
+          gateway_change "$operation" || say 'Traefik operation failed. Check service status.'
+        fi;;
       7) repo_probe || :; teleport version || :; systemctl status teleport --no-pager || :; journalctl -u teleport -n 15 --no-pager || :; if [[ -f /var/lib/tp-gateway/managed ]]; then systemctl status traefik tp-gateway-cert-sync.timer --no-pager || :; fi;;
     esac
   done

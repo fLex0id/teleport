@@ -9,6 +9,10 @@ jobs:
   gateway:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [clean, upgrade]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -30,3 +34,60 @@ jobs:
           done
           get letsencrypt/pebble/releases/download/v2.10.3/pebble-linux-amd64.tar.gz pebble.tgz 7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2
           tar -tzf pebble.tgz
+          tar -xOzf pebble.tgz pebble-linux-amd64/linux/amd64/pebble >pebble
+          chmod 755 pebble
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: fLex0id/HyTr
+          ref: b0e599b5ac2b6116653f0c1d2ababf48c56a4b97
+          path: hytr-frozen
+          persist-credentials: false
+      - name: Pin both installers, the prior TP and the exact candidate
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/fixture"
+          (cd hytr-frozen && python3 hytr/build.py)
+          cp hytr-frozen/dist/hytr.sh "$dir/0.4.7.sh"
+          cp tp.sh tests/gateway-systemd.sh "$dir/"
+          cd "$dir"
+          curl -qfsSL --retry 3 https://github.com/fLex0id/HyTr/releases/download/v0.4.6/hytr.sh -o 0.4.6.sh
+          curl -qfsSL --retry 3 https://raw.githubusercontent.com/fLex0id/teleport/c29b2b928022ab8568accfa0070846d3ec86525d/tp.sh -o previous.sh
+          echo '4287bb802d21d3767bb8a65caa1717a9c7d4cbcb3df84a3c4e62d3abc4c7f9e9  0.4.6.sh
+          83c4c23fddf6c3443067e1158b0b4499e3035abb4110a7576a6a059074d98cda  0.4.7.sh
+          f7f6e1efadf48117353b36217c8a34bb9652ea67579b4b3ba7d3d3f6677d599d  previous.sh' | sha256sum -c -
+          sha256sum tp.sh
+      - name: Private systemd node, TLS-ALPN-01, Teleport, HYTR and UDP
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          set -euo pipefail
+          if [[ $PROFILE == clean ]]; then
+            echo 'FROM ubuntu:24.04
+          RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends systemd systemd-sysv dbus procps python3 python3-yaml iproute2 curl gnupg ca-certificates openssl dnsutils util-linux gzip tar' >"$RUNNER_TEMP/Dockerfile"
+          else
+            echo 'FROM quay.io/rockylinux/rockylinux:10
+          RUN dnf install -y systemd dbus procps-ng shadow-utils python3 python3-pyyaml iproute curl-minimal gnupg2 ca-certificates openssl bind-utils util-linux gzip tar diffutils findutils hostname' >"$RUNNER_TEMP/Dockerfile"
+          fi
+          echo 'ENV container=docker
+          RUN install -d -m755 /usr/local/bin /usr/local/sbin
+          STOPSIGNAL SIGRTMIN+3
+          CMD ["/sbin/init"]' >>"$RUNNER_TEMP/Dockerfile"
+          docker build -t tp-ci - <"$RUNNER_TEMP/Dockerfile"
+          trap 'docker rm -f tp-check >/dev/null' EXIT
+          docker run -d --name tp-check --hostname tp-ci --privileged --cgroupns=private \
+            --add-host tp-ci.test:127.0.0.1 --add-host extra-ci.test:127.0.0.1 \
+            --tmpfs /run --tmpfs /run/lock -v "$RUNNER_TEMP/fixture:/ci:ro" tp-ci
+          for i in {1..90}; do
+            if docker exec tp-check systemctl is-active --quiet multi-user.target; then break; fi
+            sleep 1
+          done
+          docker exec tp-check systemctl is-active multi-user.target
+          docker exec -e TP_LAB=yes tp-check bash /ci/gateway-systemd.sh "$PROFILE"
+      - name: Real WebSocket and certificate consumer regressions
+        if: matrix.profile == 'clean'
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update -qq
+          sudo apt-get install -y -qq python3-yaml
+          sudo python3 -I tests/gateway-cert-test.py
+          sudo bash tests/gateway-routing.sh
