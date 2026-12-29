@@ -155,9 +155,32 @@ menu(){
   tr -d '\r' <session | grep -F "$2" || { tail -n 30 session; return 1; }
 }
 if [[ $1 == upgrade ]]; then
+  # Reject a failed activation at the systemd boundary, only for the new ELF.
+  mkdir -p /run/systemd/system/traefik.service.d
+  cat >/run/tp-check/start-gate <<'GATE'
+#!/bin/bash
+sha256sum /usr/local/bin/traefik | grep -q '^3a727a823053b5bbe3a6d2a3dff4c6cc29d267f326f9d8fad8b7c81a202de2e7 '
+GATE
+  chmod 755 /run/tp-check/start-gate
+  printf '[Service]\nExecStartPre=/bin/bash /run/tp-check/start-gate\n' >/run/systemd/system/traefik.service.d/gate.conf
+  systemctl daemon-reload
+  menu 10 'Activation failed. Restoring previous Traefik.'
+  rm /run/systemd/system/traefik.service.d/gate.conf
+  systemctl daemon-reload
+  check "$old"
+  sha256sum -c --quiet before
+  echo 'PASS automatic recovery after refused 3.8.3 activation'
   menu 10 'Traefik update complete'
   sha256sum -c --quiet before
   check "$new"
+  backup=/var/lib/tp-gateway/traefik-3.8.1
+  mv "$backup" "$backup.good"
+  printf '%s' broken >"$backup"
+  pid=$(systemctl show -p MainPID --value traefik)
+  menu 11 'Traefik operation failed'
+  test "$pid" = "$(systemctl show -p MainPID --value traefik)"
+  mv -f "$backup.good" "$backup"
+  echo 'PASS corrupt rollback copy refused without restart'
   menu 11 'Traefik rollback complete'
   sha256sum -c --quiet before
   check "$old"

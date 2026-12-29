@@ -793,7 +793,7 @@ gateway_activate(){
 }
 # Only the managed executable changes. Keep the existing unit, routes and ACME store.
 gateway_change(){
-  local bin=/usr/local/bin/traefik state=/var/lib/tp-gateway current wanted source
+  local bin=/usr/local/bin/traefik state=/var/lib/tp-gateway current wanted source previous
   local CLUSTER CLUSTER_PORT=443 site email extra
   [[ -f $state/managed && ! -L $state/managed && ! -L $state &&
      -f $STATE/role && $(<"$STATE/role") == cluster && ! -e $STATE/deployment.pending &&
@@ -821,20 +821,26 @@ gateway_change(){
     return $?
   fi
   if [[ $1 == update ]]; then
-    [[ ! -L $state/traefik-3.8.1 && ! -d $state/traefik-3.8.1 ]] || return 1
+    previous=$state/traefik-3.8.1
+    if [[ -e $previous || -L $previous ]]; then
+      [[ -f $previous && ! -L $previous ]] && cmp -s "$bin" "$previous" ||
+        { fail 'Unexpected file in Traefik backup location.'; return 1; }
+    else
+      install -m 0600 "$bin" "$previous" || return 1
+    fi
     gateway_download || return 1
-    install -m 0600 "$bin" "$state/traefik-3.8.1" || return 1
   else
     [[ -f $source && ! -L $source ]] || { fail 'No saved Traefik 3.8.1.'; return 1; }
+    previous=$TMP/traefik.before
+    install -m 0600 "$bin" "$previous" || return 1
   fi
-  install -m 0600 "$bin" "$TMP/traefik.before" || return 1
   if gateway_activate "$source" "$wanted"; then
     say "[OK] Traefik $1 complete. Teleport HTTPS verified."
     return 0
   fi
-  if ! cmp -s "$TMP/traefik.before" "$bin"; then
+  if ! cmp -s "$previous" "$bin"; then
     say '[ERROR] Activation failed. Restoring previous Traefik.'
-    gateway_activate "$TMP/traefik.before" "$current" || fail 'Recovery failed. Inspect traefik.service from the console.'
+    gateway_activate "$previous" "$current" || fail 'Recovery failed. Inspect traefik.service from the console.'
   fi
   return 1
 }
@@ -867,7 +873,7 @@ gateway_prepare(){
   install -d -m 0755 "$dir" "$dir/dynamic" "$dir/certificates" /usr/local/lib/tp-gateway || return 1
   install -d -m 0700 "$dir/consumers.d" "$dir/hooks.d" || return 1
   gateway_download || return 1
-  install -m 0755 "$TMP/traefik" /usr/local/bin/traefik || return 1
+  install -C -m 0755 "$TMP/traefik" /usr/local/bin/traefik || return 1
   cat >"$TMP/cert-sync.py" <<'TP_CERT_SYNC_PY'
 #!/usr/bin/env python3
 """Export ACME certificates to explicitly registered local consumers."""
