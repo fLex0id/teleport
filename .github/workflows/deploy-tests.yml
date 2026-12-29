@@ -1,6 +1,8 @@
 name: Validate Teleport deployment script
 on:
   push:
+    # On main the Pages publisher calls these same checks at its own SHA.
+    branches-ignore: [main]
     paths:
       - tp.sh
       - install-repo.sh
@@ -10,15 +12,23 @@ on:
       - 'tests/**'
       - 'gateway/**'
       - .github/workflows/deploy-tests.yml
+      - .github/workflows/firewall-tests.yml
       - .github/workflows/teleport-packages.yml
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      publishing:
+        type: boolean
+        required: true
 permissions:
   contents: read
 jobs:
+  firewalls:
+    uses: ./.github/workflows/firewall-tests.yml
   package-clients:
     # Check proposed client configuration against the live repo without deploying.
     # The publisher runs this check on main after deployment.
-    if: github.event_name == 'workflow_dispatch' || (github.ref_type == 'branch' && github.ref_name != 'main')
+    if: ${{ !inputs.publishing }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -35,7 +45,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - run: bash -n tp.sh && bash -n tests/deploy-test.sh && bash -n tests/ufw-integration.sh
+      - run: bash -n tp.sh && bash -n install-repo.sh && bash -n tests/deploy-test.sh && bash -n tests/ufw-integration.sh
       - run: shellcheck --severity=error tp.sh tests/deploy-test.sh tests/ufw-integration.sh
       - run: shellcheck --severity=warning install-repo.sh setup-publisher.sh build-repo.sh tests/{package-clients,verify-public}.sh
   behavior:
@@ -44,9 +54,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml
       - run: bash tests/deploy-test.sh
-      - run: bash tests/behavior.sh && bash tests/firewalld.sh
       - run: python3 -I tests/release-selection-test.py
       - run: python3 -I tests/publication-test.py
+      - name: Validate actual Teleport HTTPS and WebSocket routing
+        if: inputs.publishing
+        run: sudo bash tests/gateway-routing.sh
   ufw-integration:
     runs-on: ubuntu-24.04
     steps:
