@@ -77,8 +77,14 @@ jobs:
           echo "::error::Timed out waiting for $url"
           exit 1
 
-  build:
+  validate:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    uses: ./.github/workflows/deploy-tests.yml
+    with:
+      publishing: true
+
+  build:
+    needs: validate
     runs-on: ubuntu-24.04
     outputs:
       manifest_sha256: ${{ steps.publication_checksum.outputs.sha256 }}
@@ -89,24 +95,6 @@ jobs:
         with:
           # Build exactly the trusted main commit that triggered this run.
           ref: ${{ github.sha }}
-      - name: Validate deployment before publication
-        run: |
-          bash -n tp.sh
-          bash -n install-repo.sh
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq python3-yaml
-          bash tests/deploy-test.sh
-          bash tests/behavior.sh
-          bash tests/firewalld.sh
-          python3 -I tests/release-selection-test.py
-          python3 -I tests/publication-test.py
-      - name: Validate actual Teleport HTTPS and WebSocket routing
-        run: sudo bash tests/gateway-routing.sh
-      - name: Validate real UFW before publication
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ufw iptables iproute2
-          sudo unshare --mount --net --propagation private bash tests/ufw-integration.sh
       - name: Install repository index tools
         run: |
           sudo apt-get update -qq

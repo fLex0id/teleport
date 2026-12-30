@@ -21,14 +21,14 @@ cleanup() {
 }
 trap cleanup EXIT
 curl -q -fsSL --retry 3 --connect-timeout 15 --max-time 240 \
-  https://github.com/fLex0id/teleport/releases/download/19.0.3/teleport_19.0.3_amd64.deb -o "$tmp/tp.deb"
-printf '507b82acf3426ac6853fe6b81cca0ccc4036c681617a85e3fd2a2f2b74d3c2b7  %s\n' "$tmp/tp.deb" | sha256sum -c -
+  https://github.com/fLex0id/teleport/releases/download/19.1.0/teleport_19.1.0_amd64.deb -o "$tmp/tp.deb"
+printf '5bdd86fc668bf73117a77edff510d3680a30846a8fe5df4bf026d60611add50a  %s\n' "$tmp/tp.deb" | sha256sum -c -
 dpkg-deb -x "$tmp/tp.deb" "$tmp/pkg"
 teleport=$(find "$tmp/pkg" -type f -name teleport -print -quit)
 [[ -x $teleport ]]
 curl -q -fsSL --retry 3 --connect-timeout 15 --max-time 180 \
-  https://github.com/traefik/traefik/releases/download/v3.8.1/traefik_v3.8.1_linux_amd64.tar.gz -o "$tmp/tr.tgz"
-printf '555c207423f39f74acc204f5e791b64e953959c6b9394c62a144361a259fdc40  %s\n' "$tmp/tr.tgz" | sha256sum -c -
+  https://github.com/traefik/traefik/releases/download/v3.8.3/traefik_v3.8.3_linux_amd64.tar.gz -o "$tmp/tr.tgz"
+printf '363fd1d499dd6a17b9acab8650a254f9d3581f115c0d46c8f6ad21fc98743cd1  %s\n' "$tmp/tr.tgz" | sha256sum -c -
 tar -xzf "$tmp/tr.tgz" -C "$tmp" traefik
 # Test-only CA; public ACME is deliberately not simulated.
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=tp-ci-ca \
